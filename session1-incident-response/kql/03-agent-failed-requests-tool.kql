@@ -1,0 +1,14 @@
+// Agent tool "query_failed_requests": what is failing and how.
+AppRequests
+| where TimeGenerated > ago(30m)
+| where Success == false
+| summarize Failures = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+    by ResultCode, Name, AppRoleName
+| join kind=leftouter (
+    AppTraces
+    | where TimeGenerated > ago(30m)
+    | where SeverityLevel >= 3 or Message has "failed"
+    | summarize SampleErrors = make_set(Message, 5) by AppRoleName
+  ) on AppRoleName
+| project FirstSeen, LastSeen, Failures, ResultCode, Name, SampleErrors
+| order by Failures desc

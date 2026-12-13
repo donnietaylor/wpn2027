@@ -1,0 +1,702 @@
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": {
+      "When_an_alert_fires": {
+        "type": "Request",
+        "kind": "Http",
+        "inputs": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "schemaId": {
+                "type": "string"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "essentials": {
+                    "type": "object",
+                    "properties": {
+                      "alertId": {
+                        "type": "string"
+                      },
+                      "alertRule": {
+                        "type": "string"
+                      },
+                      "severity": {
+                        "type": "string"
+                      },
+                      "monitorCondition": {
+                        "type": "string"
+                      },
+                      "firedDateTime": {
+                        "type": "string"
+                      },
+                      "alertTargetIDs": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "alertContext": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "Only_fired_alerts": {
+        "type": "If",
+        "expression": {
+          "and": [
+            {
+              "equals": [
+                "@triggerBody()?['data']?['essentials']?['monitorCondition']",
+                "Fired"
+              ]
+            }
+          ]
+        },
+        "actions": {},
+        "else": {
+          "actions": {
+            "Ignore_resolved": {
+              "type": "Terminate",
+              "inputs": {
+                "runStatus": "Cancelled"
+              }
+            }
+          }
+        },
+        "runAfter": {}
+      },
+      "Investigate": {
+        "type": "Compose",
+        "description": "PLACEHOLDER for the Agent action. Replace with the Agent (see agent/build-guide.md). Returns a fixed verdict so the workflow runs end to end without AI.",
+        "inputs": {
+          "rootCause": "Placeholder verdict: APP_CONFIG on the production slot differs from the staging slot",
+          "evidence": [
+            "Placeholder: replace this Compose with the Agent action"
+          ],
+          "confidence": "low",
+          "action": "escalate"
+        },
+        "runAfter": {
+          "Only_fired_alerts": [
+            "Succeeded"
+          ]
+        }
+      },
+      "Parse_verdict": {
+        "type": "ParseJson",
+        "description": "After adding the Agent, set content to the agent's final response (a JSON string): @json(<agent final message token>).",
+        "inputs": {
+          "content": "@outputs('Investigate')",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "rootCause": {
+                "type": "string"
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "confidence": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "restart",
+                  "swapSlot",
+                  "restoreSetting",
+                  "escalate"
+                ]
+              }
+            },
+            "required": [
+              "rootCause",
+              "evidence",
+              "confidence",
+              "action"
+            ]
+          }
+        },
+        "runAfter": {
+          "Investigate": [
+            "Succeeded"
+          ]
+        }
+      },
+      "Count_recent_actions": {
+        "type": "Http",
+        "inputs": {
+          "method": "POST",
+          "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": {
+            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action != 'escalate' | count"
+          },
+          "authentication": {
+            "type": "ManagedServiceIdentity",
+            "audience": "https://api.loganalytics.io"
+          }
+        },
+        "runAfter": {
+          "Parse_verdict": [
+            "Succeeded"
+          ]
+        }
+      },
+      "Gate": {
+        "type": "If",
+        "description": "Act only on high confidence, an allow-listed action, the kill switch off, and under the hourly action cap.",
+        "expression": {
+          "and": [
+            {
+              "equals": [
+                "@body('Parse_verdict')?['confidence']",
+                "high"
+              ]
+            },
+            {
+              "contains": [
+                "@split(appsetting('IR_ALLOWED_ACTIONS'), ',')",
+                "@body('Parse_verdict')?['action']"
+              ]
+            },
+            {
+              "equals": [
+                "@toLower(appsetting('IR_KILL_SWITCH'))",
+                "false"
+              ]
+            },
+            {
+              "less": [
+                "@coalesce(body('Count_recent_actions')?['tables']?[0]?['rows']?[0]?[0], 0)",
+                "@int(appsetting('IR_MAX_ACTIONS_PER_HOUR'))"
+              ]
+            }
+          ]
+        },
+        "actions": {
+          "Remediate": {
+            "type": "Switch",
+            "expression": "@body('Parse_verdict')?['action']",
+            "cases": {
+              "Restart": {
+                "case": "restart",
+                "actions": {
+                  "Restart_app": {
+                    "type": "Http",
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/restart?api-version=2023-12-01",
+                      "authentication": {
+                        "type": "ManagedServiceIdentity",
+                        "audience": "https://management.azure.com"
+                      }
+                    }
+                  }
+                }
+              },
+              "Swap_slot": {
+                "case": "swapSlot",
+                "actions": {
+                  "Swap_slot_back": {
+                    "type": "Http",
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slotsswap?api-version=2023-12-01",
+                      "headers": {
+                        "Content-Type": "application/json"
+                      },
+                      "body": {
+                        "targetSlot": "staging",
+                        "preserveVnet": true
+                      },
+                      "authentication": {
+                        "type": "ManagedServiceIdentity",
+                        "audience": "https://management.azure.com"
+                      }
+                    }
+                  }
+                }
+              },
+              "Restore_setting": {
+                "case": "restoreSetting",
+                "actions": {
+                  "Read_production_settings": {
+                    "type": "Http",
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings/list?api-version=2023-12-01",
+                      "authentication": {
+                        "type": "ManagedServiceIdentity",
+                        "audience": "https://management.azure.com"
+                      }
+                    }
+                  },
+                  "Read_staging_settings": {
+                    "type": "Http",
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slots/staging/config/appsettings/list?api-version=2023-12-01",
+                      "authentication": {
+                        "type": "ManagedServiceIdentity",
+                        "audience": "https://management.azure.com"
+                      }
+                    },
+                    "runAfter": {
+                      "Read_production_settings": [
+                        "Succeeded"
+                      ]
+                    }
+                  },
+                  "Write_known_good_APP_CONFIG": {
+                    "type": "Http",
+                    "description": "Copies APP_CONFIG from the staging slot (known good) to production. Only this one setting changes.",
+                    "inputs": {
+                      "method": "PUT",
+                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings?api-version=2023-12-01",
+                      "headers": {
+                        "Content-Type": "application/json"
+                      },
+                      "body": {
+                        "properties": "@setProperty(body('Read_production_settings')?['properties'], 'APP_CONFIG', body('Read_staging_settings')?['properties']?['APP_CONFIG'])"
+                      },
+                      "authentication": {
+                        "type": "ManagedServiceIdentity",
+                        "audience": "https://management.azure.com"
+                      }
+                    },
+                    "runAfter": {
+                      "Read_staging_settings": [
+                        "Succeeded"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "default": {
+              "actions": {}
+            }
+          },
+          "Wait_two_minutes": {
+            "type": "Wait",
+            "inputs": {
+              "interval": {
+                "count": 2,
+                "unit": "Minute"
+              }
+            },
+            "runAfter": {
+              "Remediate": [
+                "Succeeded"
+              ]
+            }
+          },
+          "Verify_failure_rate": {
+            "type": "Http",
+            "inputs": {
+              "method": "POST",
+              "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
+              "headers": {
+                "Content-Type": "application/json"
+              },
+              "body": {
+                "query": "AppRequests | where TimeGenerated > ago(3m) | summarize Total = count(), Failed = countif(Success == false) | extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total) | extend Healthy = Total > 0 and FailureRate < 0.05"
+              },
+              "authentication": {
+                "type": "ManagedServiceIdentity",
+                "audience": "https://api.loganalytics.io"
+              }
+            },
+            "runAfter": {
+              "Wait_two_minutes": [
+                "Succeeded"
+              ]
+            }
+          },
+          "Healthy": {
+            "type": "If",
+            "expression": {
+              "and": [
+                {
+                  "equals": [
+                    "@body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3]",
+                    true
+                  ]
+                }
+              ]
+            },
+            "actions": {
+              "Close_alert": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://management.azure.com@{triggerBody()?['data']?['essentials']?['alertId']}/changestate?api-version=2019-05-05-preview&newState=Closed",
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                }
+              },
+              "Post_fixed": {
+                "type": "If",
+                "expression": {
+                  "and": [
+                    {
+                      "not": {
+                        "equals": [
+                          "@appsetting('IR_TEAMS_WEBHOOK_URL')",
+                          ""
+                        ]
+                      }
+                    }
+                  ]
+                },
+                "actions": {
+                  "Post_card": {
+                    "type": "Http",
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "@{appsetting('IR_TEAMS_WEBHOOK_URL')}",
+                      "headers": {
+                        "Content-Type": "application/json"
+                      },
+                      "body": {
+                        "type": "message",
+                        "attachments": [
+                          {
+                            "contentType": "application/vnd.microsoft.card.adaptive",
+                            "content": {
+                              "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                              "type": "AdaptiveCard",
+                              "version": "1.4",
+                              "body": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Fixed automatically",
+                                  "weight": "Bolder",
+                                  "size": "Medium",
+                                  "color": "Good",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Alert: @{triggerBody()?['data']?['essentials']?['alertRule']}",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Root cause: @{body('Parse_verdict')?['rootCause']}",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Action: @{body('Parse_verdict')?['action']}. Failure rate is back to normal and the alert is closed.",
+                                  "wrap": true
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                "else": {
+                  "actions": {}
+                },
+                "runAfter": {
+                  "Close_alert": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Audit_fixed": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "@{appsetting('IR_DCR_ENDPOINT')}/dataCollectionRules/@{appsetting('IR_DCR_IMMUTABLE_ID')}/streams/Custom-IncidentAudit?api-version=2023-01-01",
+                  "headers": {
+                    "Content-Type": "application/json"
+                  },
+                  "body": [
+                    {
+                      "TimeGenerated": "@{utcNow()}",
+                      "AlertId": "@{triggerBody()?['data']?['essentials']?['alertId']}",
+                      "AlertRule": "@{triggerBody()?['data']?['essentials']?['alertRule']}",
+                      "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
+                      "RootCause": "@{body('Parse_verdict')?['rootCause']}",
+                      "Confidence": "@{body('Parse_verdict')?['confidence']}",
+                      "Action": "@{body('Parse_verdict')?['action']}",
+                      "Outcome": "fixed",
+                      "Evidence": "@body('Parse_verdict')?['evidence']"
+                    }
+                  ],
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://monitor.azure.com"
+                  }
+                },
+                "runAfter": {
+                  "Post_fixed": [
+                    "Succeeded"
+                  ]
+                }
+              }
+            },
+            "else": {
+              "actions": {
+                "Post_fix_failed": {
+                  "type": "If",
+                  "expression": {
+                    "and": [
+                      {
+                        "not": {
+                          "equals": [
+                            "@appsetting('IR_TEAMS_WEBHOOK_URL')",
+                            ""
+                          ]
+                        }
+                      }
+                    ]
+                  },
+                  "actions": {
+                    "Post_card": {
+                      "type": "Http",
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "@{appsetting('IR_TEAMS_WEBHOOK_URL')}",
+                        "headers": {
+                          "Content-Type": "application/json"
+                        },
+                        "body": {
+                          "type": "message",
+                          "attachments": [
+                            {
+                              "contentType": "application/vnd.microsoft.card.adaptive",
+                              "content": {
+                                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                                "type": "AdaptiveCard",
+                                "version": "1.4",
+                                "body": [
+                                  {
+                                    "type": "TextBlock",
+                                    "text": "Fix did not hold: a human is needed",
+                                    "weight": "Bolder",
+                                    "size": "Medium",
+                                    "color": "Attention",
+                                    "wrap": true
+                                  },
+                                  {
+                                    "type": "TextBlock",
+                                    "text": "Alert: @{triggerBody()?['data']?['essentials']?['alertRule']}",
+                                    "wrap": true
+                                  },
+                                  {
+                                    "type": "TextBlock",
+                                    "text": "Root cause guess: @{body('Parse_verdict')?['rootCause']} (confidence: @{body('Parse_verdict')?['confidence']})",
+                                    "wrap": true
+                                  },
+                                  {
+                                    "type": "TextBlock",
+                                    "text": "Action taken: @{body('Parse_verdict')?['action']}. Failures continue after two minutes.",
+                                    "wrap": true
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "else": {
+                    "actions": {}
+                  },
+                  "runAfter": {}
+                },
+                "Audit_fix_failed": {
+                  "type": "Http",
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "@{appsetting('IR_DCR_ENDPOINT')}/dataCollectionRules/@{appsetting('IR_DCR_IMMUTABLE_ID')}/streams/Custom-IncidentAudit?api-version=2023-01-01",
+                    "headers": {
+                      "Content-Type": "application/json"
+                    },
+                    "body": [
+                      {
+                        "TimeGenerated": "@{utcNow()}",
+                        "AlertId": "@{triggerBody()?['data']?['essentials']?['alertId']}",
+                        "AlertRule": "@{triggerBody()?['data']?['essentials']?['alertRule']}",
+                        "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
+                        "RootCause": "@{body('Parse_verdict')?['rootCause']}",
+                        "Confidence": "@{body('Parse_verdict')?['confidence']}",
+                        "Action": "@{body('Parse_verdict')?['action']}",
+                        "Outcome": "fix-failed",
+                        "Evidence": "@body('Parse_verdict')?['evidence']"
+                      }
+                    ],
+                    "authentication": {
+                      "type": "ManagedServiceIdentity",
+                      "audience": "https://monitor.azure.com"
+                    }
+                  },
+                  "runAfter": {
+                    "Post_fix_failed": [
+                      "Succeeded"
+                    ]
+                  }
+                }
+              }
+            },
+            "runAfter": {
+              "Verify_failure_rate": [
+                "Succeeded"
+              ]
+            }
+          }
+        },
+        "else": {
+          "actions": {
+            "Post_escalation": {
+              "type": "If",
+              "expression": {
+                "and": [
+                  {
+                    "not": {
+                      "equals": [
+                        "@appsetting('IR_TEAMS_WEBHOOK_URL')",
+                        ""
+                      ]
+                    }
+                  }
+                ]
+              },
+              "actions": {
+                "Post_card": {
+                  "type": "Http",
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "@{appsetting('IR_TEAMS_WEBHOOK_URL')}",
+                    "headers": {
+                      "Content-Type": "application/json"
+                    },
+                    "body": {
+                      "type": "message",
+                      "attachments": [
+                        {
+                          "contentType": "application/vnd.microsoft.card.adaptive",
+                          "content": {
+                            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                            "type": "AdaptiveCard",
+                            "version": "1.4",
+                            "body": [
+                              {
+                                "type": "TextBlock",
+                                "text": "Needs a human",
+                                "weight": "Bolder",
+                                "size": "Medium",
+                                "color": "Warning",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Alert: @{triggerBody()?['data']?['essentials']?['alertRule']}",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Root cause guess: @{body('Parse_verdict')?['rootCause']} (confidence: @{body('Parse_verdict')?['confidence']})",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Proposed action: @{body('Parse_verdict')?['action']}. The gate did not allow it to run automatically.",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Evidence: @{join(body('Parse_verdict')?['evidence'], '; ')}",
+                                "wrap": true
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {}
+              },
+              "runAfter": {}
+            },
+            "Audit_escalated": {
+              "type": "Http",
+              "inputs": {
+                "method": "POST",
+                "uri": "@{appsetting('IR_DCR_ENDPOINT')}/dataCollectionRules/@{appsetting('IR_DCR_IMMUTABLE_ID')}/streams/Custom-IncidentAudit?api-version=2023-01-01",
+                "headers": {
+                  "Content-Type": "application/json"
+                },
+                "body": [
+                  {
+                    "TimeGenerated": "@{utcNow()}",
+                    "AlertId": "@{triggerBody()?['data']?['essentials']?['alertId']}",
+                    "AlertRule": "@{triggerBody()?['data']?['essentials']?['alertRule']}",
+                    "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
+                    "RootCause": "@{body('Parse_verdict')?['rootCause']}",
+                    "Confidence": "@{body('Parse_verdict')?['confidence']}",
+                    "Action": "@{body('Parse_verdict')?['action']}",
+                    "Outcome": "escalated",
+                    "Evidence": "@body('Parse_verdict')?['evidence']"
+                  }
+                ],
+                "authentication": {
+                  "type": "ManagedServiceIdentity",
+                  "audience": "https://monitor.azure.com"
+                }
+              },
+              "runAfter": {
+                "Post_escalation": [
+                  "Succeeded"
+                ]
+              }
+            }
+          }
+        },
+        "runAfter": {
+          "Count_recent_actions": [
+            "Succeeded"
+          ]
+        }
+      }
+    },
+    "outputs": {}
+  },
+  "kind": "Stateful"
+}

@@ -1,0 +1,13 @@
+// Build 1 (written live): find anomalies in failed requests with series_decompose_anomalies().
+// Run in the Log Analytics workspace that backs Application Insights.
+AppRequests
+| where TimeGenerated > ago(7d)
+| where Success == false
+| make-series Failed = count() default = 0
+    on TimeGenerated from ago(7d) to now() step 5m by AppRoleName
+| extend (Anomalies, Score, Expected) = series_decompose_anomalies(Failed, 2.5)
+| mv-expand TimeGenerated to typeof(datetime), Failed to typeof(long),
+    Anomalies to typeof(int), Score to typeof(double), Expected to typeof(double)
+| where Anomalies > 0
+| project TimeGenerated, AppRoleName, Failed, Expected, Score
+| order by TimeGenerated desc

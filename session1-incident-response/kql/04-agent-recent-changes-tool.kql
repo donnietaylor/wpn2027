@@ -1,0 +1,13 @@
+// Agent tool "list_recent_changes": Azure Resource Graph query (not Log Analytics).
+// Replace <webAppId> with the web app resource ID; the workflow injects it from IR_TARGET_WEBAPP_ID.
+resourcechanges
+| extend changeTime = todatetime(properties.changeAttributes.timestamp),
+         targetResourceId = tostring(properties.targetResourceId),
+         changeType = tostring(properties.changeType),
+         changedBy = tostring(properties.changeAttributes.changedBy),
+         changes = properties.changes
+| where changeTime > ago(2h)
+| where targetResourceId startswith '<webAppId>'
+| project changeTime, targetResourceId, changeType, changedBy, changes
+| order by changeTime desc
+| take 20

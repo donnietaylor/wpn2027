@@ -1,0 +1,10 @@
+// Rate limit: remediation actions taken in the last hour (compared with IR_MAX_ACTIONS_PER_HOUR).
+IncidentAudit_CL
+| where TimeGenerated > ago(1h)
+| where Action != "escalate"
+| count
+
+// Audit trail: every incident the pipeline handled.
+// IncidentAudit_CL
+// | project TimeGenerated, AlertRule, RootCause, Confidence, Action, Outcome
+// | order by TimeGenerated desc

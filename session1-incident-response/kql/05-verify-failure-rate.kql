@@ -1,0 +1,6 @@
+// Verify step: is the app healthy again? Run two minutes after the remediation action.
+AppRequests
+| where TimeGenerated > ago(3m)
+| summarize Total = count(), Failed = countif(Success == false)
+| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)
+| extend Healthy = Total > 0 and FailureRate < 0.05
