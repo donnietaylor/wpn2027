@@ -1,8 +1,8 @@
 {
   "name": "ir-demo-app",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Demo web app that fails when its APP_CONFIG setting is bad",
+  "description": "Demo web app that reads its product list from Cosmos DB",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
   "engines": { "node": ">=20" }

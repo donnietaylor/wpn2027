@@ -82,7 +82,7 @@
         "type": "Compose",
         "description": "PLACEHOLDER for the Agent action (see agent/build-guide.md). Returns a fixed verdict in the same shape as the agent's output, so the workflow runs end to end without AI.",
         "inputs": {
-          "lastAssistantMessage": "{\"rootCause\": \"Placeholder verdict: the agent has not been added yet\", \"evidence\": [\"Placeholder: replace this Compose with the Agent action\"], \"confidence\": \"low\", \"action\": \"escalate\"}"
+          "lastAssistantMessage": "{\"rootCause\": \"Placeholder verdict: the agent has not been added yet\", \"evidence\": [\"Placeholder: replace this Compose with the Agent action\"], \"confidence\": \"low\", \"action\": \"escalate\", \"target\": \"\"}"
         },
         "runAfter": {
           "Only_fired_alerts": [
@@ -118,18 +118,20 @@
               "action": {
                 "type": "string",
                 "enum": [
-                  "restart",
-                  "swapSlot",
-                  "restoreSetting",
+                  "stopContainer",
                   "escalate"
                 ]
+              },
+              "target": {
+                "type": "string"
               }
             },
             "required": [
               "rootCause",
               "evidence",
               "confidence",
-              "action"
+              "action",
+              "target"
             ]
           }
         },
@@ -256,7 +258,7 @@
             "Content-Type": "application/json"
           },
           "body": {
-            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action != 'escalate' | count"
+            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action == 'stopContainer' and Outcome != 'escalated' | count"
           },
           "authentication": {
             "type": "ManagedServiceIdentity",
@@ -271,7 +273,7 @@
       },
       "Gate": {
         "type": "If",
-        "description": "Act only on high confidence, an allow-listed action, the kill switch off, and under the hourly action cap.",
+        "description": "Act only on high confidence, an allow-listed action and target, the kill switch off, and under the hourly action cap.",
         "expression": {
           "and": [
             {
@@ -284,6 +286,12 @@
               "contains": [
                 "@split(appsetting('IR_ALLOWED_ACTIONS'), ',')",
                 "@body('Parse_verdict')?['action']"
+              ]
+            },
+            {
+              "contains": [
+                "@split(appsetting('IR_STOPPABLE_CONTAINERS'), ',')",
+                "@body('Parse_verdict')?['target']"
               ]
             },
             {
@@ -305,96 +313,18 @@
             "type": "Switch",
             "expression": "@body('Parse_verdict')?['action']",
             "cases": {
-              "Restart": {
-                "case": "restart",
+              "Stop_container": {
+                "case": "stopContainer",
                 "actions": {
-                  "Restart_app": {
+                  "Stop_the_container": {
                     "type": "Http",
                     "inputs": {
                       "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/restart?api-version=2023-12-01",
+                      "uri": "https://management.azure.com/subscriptions/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}/resourceGroups/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}/providers/Microsoft.ContainerInstance/containerGroups/@{body('Parse_verdict')?['target']}/stop?api-version=2023-05-01",
                       "authentication": {
                         "type": "ManagedServiceIdentity",
                         "audience": "https://management.azure.com"
                       }
-                    }
-                  }
-                }
-              },
-              "Swap_slot": {
-                "case": "swapSlot",
-                "actions": {
-                  "Swap_slot_back": {
-                    "type": "Http",
-                    "inputs": {
-                      "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slotsswap?api-version=2023-12-01",
-                      "headers": {
-                        "Content-Type": "application/json"
-                      },
-                      "body": {
-                        "targetSlot": "staging",
-                        "preserveVnet": true
-                      },
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    }
-                  }
-                }
-              },
-              "Restore_setting": {
-                "case": "restoreSetting",
-                "actions": {
-                  "Read_production_settings": {
-                    "type": "Http",
-                    "inputs": {
-                      "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings/list?api-version=2023-12-01",
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    }
-                  },
-                  "Read_staging_settings": {
-                    "type": "Http",
-                    "inputs": {
-                      "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slots/staging/config/appsettings/list?api-version=2023-12-01",
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    },
-                    "runAfter": {
-                      "Read_production_settings": [
-                        "Succeeded"
-                      ]
-                    }
-                  },
-                  "Write_known_good_APP_CONFIG": {
-                    "type": "Http",
-                    "description": "Copies APP_CONFIG from the staging slot (known good) to production. Only this one setting changes.",
-                    "inputs": {
-                      "method": "PUT",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings?api-version=2023-12-01",
-                      "headers": {
-                        "Content-Type": "application/json"
-                      },
-                      "body": {
-                        "properties": "@setProperty(body('Read_production_settings')?['properties'], 'APP_CONFIG', body('Read_staging_settings')?['properties']?['APP_CONFIG'])"
-                      },
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    },
-                    "runAfter": {
-                      "Read_staging_settings": [
-                        "Succeeded"
-                      ]
                     }
                   }
                 }
@@ -406,18 +336,18 @@
           },
           "Wait_until_healthy": {
             "type": "Until",
-            "description": "Checks every 30 seconds, for up to 8 minutes. An app setting change restarts the app, which takes a minute or more, and the 90-second window has to clear the failures from before the fix.",
+            "description": "Checks every 20 seconds, for up to 8 minutes, until the last minute of requests is healthy.",
             "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
             "limit": {
-              "count": 16,
+              "count": 24,
               "timeout": "PT8M"
             },
             "actions": {
-              "Wait_30_seconds": {
+              "Wait_20_seconds": {
                 "type": "Wait",
                 "inputs": {
                   "interval": {
-                    "count": 30,
+                    "count": 20,
                     "unit": "Second"
                   }
                 }
@@ -431,7 +361,7 @@
                     "Content-Type": "application/json"
                   },
                   "body": {
-                    "query": "AppRequests\n| where TimeGenerated > ago(90s)\n| summarize Total = count(), Failed = countif(Success == false)\n| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)\n| extend Healthy = Total > 0 and FailureRate < 0.05"
+                    "query": "AppRequests\n| where TimeGenerated > ago(60s)\n| where AppRoleName == '@{last(split(appsetting('IR_TARGET_WEBAPP_ID'), '/'))}'\n| summarize Total = count(), Failed = countif(Success == false)\n| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)\n| extend Healthy = Total > 0 and FailureRate < 0.05"
                   },
                   "authentication": {
                     "type": "ManagedServiceIdentity",
@@ -439,7 +369,7 @@
                   }
                 },
                 "runAfter": {
-                  "Wait_30_seconds": [
+                  "Wait_20_seconds": [
                     "Succeeded"
                   ]
                 }
@@ -466,9 +396,10 @@
             "actions": {
               "Close_alert": {
                 "type": "Http",
+                "description": "Uses the alert's address under the resource it fired on, so rights on the resource group are enough.",
                 "inputs": {
                   "method": "POST",
-                  "uri": "https://management.azure.com@{triggerBody()?['data']?['essentials']?['alertId']}/changestate?api-version=2019-05-05-preview&newState=Closed",
+                  "uri": "https://management.azure.com@{triggerBody()?['data']?['essentials']?['alertTargetIDs']?[0]}/providers/Microsoft.AlertsManagement/alerts/@{last(split(triggerBody()?['data']?['essentials']?['alertId'], '/'))}/changestate?api-version=2019-05-05-preview&newState=Closed",
                   "authentication": {
                     "type": "ManagedServiceIdentity",
                     "audience": "https://management.azure.com"
@@ -528,7 +459,7 @@
                                 },
                                 {
                                   "type": "TextBlock",
-                                  "text": "Action: @{body('Parse_verdict')?['action']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                  "text": "Action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
                                   "wrap": true
                                 }
                               ]
@@ -637,7 +568,7 @@
                                   },
                                   {
                                     "type": "TextBlock",
-                                    "text": "Action taken: @{body('Parse_verdict')?['action']}. The app is still not healthy.",
+                                    "text": "Action taken: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The app is still not healthy.",
                                     "wrap": true
                                   }
                                 ]
@@ -751,7 +682,7 @@
                               },
                               {
                                 "type": "TextBlock",
-                                "text": "Proposed action: @{body('Parse_verdict')?['action']}. The gate did not allow it to run automatically.",
+                                "text": "Proposed action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The gate did not allow it to run automatically.",
                                 "wrap": true
                               },
                               {

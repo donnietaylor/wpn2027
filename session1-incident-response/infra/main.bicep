@@ -1,5 +1,5 @@
 // Automating Incident Response with Azure AI - reference environment
-// Deploys: Log Analytics, Application Insights, a demo web app (with staging slot),
+// Deploys: Log Analytics, Application Insights, a demo web app, a Cosmos DB database,
 // Azure OpenAI, Logic Apps Standard (managed identity), a log search alert rule,
 // an action group, and an audit table with a data collection rule.
 //
@@ -56,11 +56,11 @@ var names = {
   actionGroup: '${prefix}-ag'
   alertRule: '${prefix}-failed-requests-anomaly'
   dcr: '${prefix}-dcr-audit'
+  cosmos: '${prefix}-cosmos-${suffix}'
 }
 
 // Built-in role definition IDs
 var roles = {
-  websiteContributor: 'de139f84-1756-47ae-9be6-808fbbe84772'
   logAnalyticsReader: '73c42c96-874c-492b-b04d-ab87d138a893'
   monitoringContributor: '749f88d5-cbae-40b8-bcfc-e573ddc772fa'
   reader: 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
@@ -92,14 +92,14 @@ resource webPlan 'Microsoft.Web/serverfarms@2023-12-01' = {
   name: names.webPlan
   location: location
   kind: 'linux'
-  sku: { name: 'S1' } // Standard tier or above is needed for deployment slots
+  sku: { name: 'S1' }
   properties: { reserved: true }
 }
 
 var webAppSettings = [
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
   { name: 'ApplicationInsightsAgent_EXTENSION_VERSION', value: '~3' }
-  { name: 'APP_CONFIG', value: '{"catalogPageSize":20,"featureFlags":{"newCheckout":false}}' }
+  { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
   { name: 'SCM_DO_BUILD_DURING_DEPLOYMENT', value: 'false' }
 ]
 
@@ -107,6 +107,7 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
   name: names.webApp
   location: location
   kind: 'app,linux'
+  identity: { type: 'SystemAssigned' }
   properties: {
     serverFarmId: webPlan.id
     httpsOnly: true
@@ -120,19 +121,56 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
   }
 }
 
-resource stagingSlot 'Microsoft.Web/sites/slots@2023-12-01' = {
-  parent: webApp
-  name: 'staging'
+// ---------- Database ----------
+// 400 RU/s shared by both containers: whatever uses it up starves everything else in the database.
+resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' = {
+  name: names.cosmos
   location: location
-  kind: 'app,linux'
+  kind: 'GlobalDocumentDB'
   properties: {
-    serverFarmId: webPlan.id
-    httpsOnly: true
-    siteConfig: {
-      linuxFxVersion: 'NODE|20-lts'
-      appCommandLine: 'node server.js'
-      appSettings: webAppSettings
+    databaseAccountOfferType: 'Standard'
+    locations: [ { locationName: location, failoverPriority: 0 } ]
+    consistencyPolicy: { defaultConsistencyLevel: 'Session' }
+    disableLocalAuth: true // managed identities only, no keys
+  }
+
+  resource shop 'sqlDatabases' = {
+    name: 'shop'
+    properties: {
+      resource: { id: 'shop' }
+      options: { throughput: 400 }
     }
+
+    resource products 'containers' = {
+      name: 'products'
+      properties: { resource: { id: 'products', partitionKey: { paths: [ '/category' ], kind: 'Hash' } } }
+    }
+
+    resource reports 'containers' = {
+      name: 'reports'
+      properties: { resource: { id: 'reports', partitionKey: { paths: [ '/period' ], kind: 'Hash' } } }
+    }
+  }
+
+  // The web app reads and writes data (Cosmos DB Built-in Data Contributor)
+  resource webAppData 'sqlRoleAssignments' = {
+    name: guid(cosmos.id, webApp.id, 'data')
+    properties: {
+      principalId: webApp.identity.principalId
+      roleDefinitionId: '${cosmos.id}/sqlRoleDefinitions/00000000-0000-0000-0000-000000000002'
+      scope: cosmos.id
+    }
+  }
+}
+
+// One log row per database request: who made it and what it cost (CDBDataPlaneRequests table)
+resource cosmosDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'to-log-analytics'
+  scope: cosmos
+  properties: {
+    workspaceId: workspace.id
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [ { category: 'DataPlaneRequests', enabled: true } ]
   }
 }
 
@@ -288,7 +326,9 @@ resource logicApp 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'IR_OPENAI_RESOURCE_ID', value: openAi.id } // read by logicapp/connections.json
         { name: 'IR_DCR_ENDPOINT', value: auditDcr.properties.endpoints.logsIngestion }
         { name: 'IR_DCR_IMMUTABLE_ID', value: auditDcr.properties.immutableId }
-        { name: 'IR_ALLOWED_ACTIONS', value: 'restart,swapSlot,restoreSetting' }
+        { name: 'IR_ALLOWED_ACTIONS', value: 'stopContainer' }
+        { name: 'IR_STOPPABLE_CONTAINERS', value: 'reporting-job' } // the only containers the workflow may stop
+        { name: 'IR_DATABASE_ID', value: cosmos.id }
         { name: 'IR_MAX_ACTIONS_PER_HOUR', value: '3' }
         { name: 'IR_KILL_SWITCH', value: 'false' } // set to true to stop every remediation action
         { name: 'IR_TEAMS_WEBHOOK_URL', value: teamsWebhookUrl }
@@ -298,16 +338,6 @@ resource logicApp 'Microsoft.Web/sites@2023-12-01' = {
 }
 
 // ---------- Least-privilege role assignments for the Logic App identity ----------
-resource raWebApp 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(webApp.id, logicApp.id, roles.websiteContributor)
-  scope: webApp
-  properties: {
-    principalId: logicApp.identity.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.websiteContributor)
-  }
-}
-
 resource raWorkspace 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(workspace.id, logicApp.id, roles.logAnalyticsReader)
   scope: workspace
@@ -318,7 +348,7 @@ resource raWorkspace 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-// Reader on the resource group: Resource Graph change queries for the agent's change tool
+// Reader on the resource group: the agent's resource, change and metric tools
 resource raReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(resourceGroup().id, logicApp.id, roles.reader)
   properties: {
@@ -375,10 +405,7 @@ resource actionGroup 'Microsoft.Insights/actionGroups@2023-01-01' = {
   }
 }
 
-var failedRequestsQuery = '''
-AppRequests
-| where Success == false
-'''
+var failedRequestsQuery = 'AppRequests | where AppRoleName == "${names.webApp}" | where Success == false'
 
 resource alertRule 'Microsoft.Insights/scheduledQueryRules@2026-03-01' = {
   name: names.alertRule
@@ -390,9 +417,10 @@ resource alertRule 'Microsoft.Insights/scheduledQueryRules@2026-03-01' = {
     severity: 2
     enabled: true
     scopes: [ workspace.id ] // AppRequests is the workspace table name; an App Insights scope would need 'requests'
-    evaluationFrequency: 'PT5M'
+    evaluationFrequency: useDynamicThreshold ? 'PT5M' : 'PT1M'
     windowSize: 'PT5M'
     autoMitigate: false // the workflow closes the alert after a verified fix
+    muteActionsDuration: 'PT10M' // failures from before the fix stay in the window for a while; do not start a second run for them
     criteria: {
       allOf: [
         useDynamicThreshold ? {
@@ -425,6 +453,7 @@ resource alertRule 'Microsoft.Insights/scheduledQueryRules@2026-03-01' = {
 }
 
 output webAppName string = webApp.name
+output cosmosAccountName string = cosmos.name
 output webAppUrl string = 'https://${webApp.properties.defaultHostName}'
 output logicAppName string = logicApp.name
 output workspaceId string = workspace.properties.customerId

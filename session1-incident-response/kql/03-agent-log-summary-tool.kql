@@ -1,0 +1,15 @@
+// Agent tool "get_log_summary": errors, warnings and events from every service, grouped.
+// The Logic App's own telemetry is left out.
+let since = ago(10m);
+union
+  (AppRequests | where TimeGenerated > since and Success == false
+    | project TimeGenerated, Service = AppRoleName, Kind = "failed request", Detail = strcat(Name, " returned ", ResultCode)),
+  (AppDependencies | where TimeGenerated > since and Success == false
+    | project TimeGenerated, Service = AppRoleName, Kind = "failed outgoing call", Detail = strcat("call to ", Target, " returned ", ResultCode)),
+  (AppExceptions | where TimeGenerated > since
+    | project TimeGenerated, Service = AppRoleName, Kind = "exception", Detail = strcat(ExceptionType, ": ", substring(OuterMessage, 0, 200))),
+  (AppTraces | where TimeGenerated > since and SeverityLevel >= 1
+    | project TimeGenerated, Service = AppRoleName, Kind = case(SeverityLevel >= 3, "error log", SeverityLevel == 2, "warning log", "info log"), Detail = substring(Message, 0, 250))
+| where Service != '<logicAppName>'
+| summarize Count = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by Service, Kind, Detail
+| top 40 by LastSeen desc

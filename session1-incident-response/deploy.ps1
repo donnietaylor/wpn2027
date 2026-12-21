@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Deploys the whole incident response demo: infrastructure, web app (both slots),
+  Deploys the whole incident response demo: infrastructure, web app, database, reporting job,
   the incident workflow with its AI agent, and the alert -> workflow wiring.
 
 .EXAMPLE
@@ -78,15 +78,13 @@ $logicApp = $out.logicAppName.value
 Write-Host "Web app: $webApp   Logic App: $logicApp"
 
 if (-not $SkipApp) {
-  Step 'Web app code to production and staging slots'
+  Step 'Web app code'
   $appZip = Join-Path $work 'app.zip'
   Compress-Archive -Path (Join-Path $root 'app/server.js'), (Join-Path $root 'app/package.json') -DestinationPath $appZip
   # No CLI status tracking: on a new site it reports the crash from before the code existed
   # ('node server.js' with no server.js) as a failed deploy. Check /health instead.
   az webapp deploy @sub -g $ResourceGroup -n $webApp --src-path $appZip --type zip --track-status false -o none
-  az webapp deploy @sub -g $ResourceGroup -n $webApp --slot staging --src-path $appZip --type zip --track-status false -o none
   Wait-Healthy "https://$webApp.azurewebsites.net/health"
-  Wait-Healthy "https://$webApp-staging.azurewebsites.net/health"
 }
 
 Step "Workflow '$WorkflowName' ($(if ($Placeholder) { 'placeholder AI step' } else { 'with the Agent' }))"
@@ -103,6 +101,12 @@ $laZip = Join-Path $work 'logicapp.zip'
 Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $laZip
 az logicapp deployment source config-zip @sub -g $ResourceGroup -n $logicApp --src $laZip -o none
 
+# Creating the container also starts it, so do this while the alert is not wired to the workflow.
+Step 'Reporting job (deployed, then stopped)'
+az deployment group create @sub -g $ResourceGroup -n reporting-job -f (Join-Path $root 'infra/job.bicep') `
+  -p cosmosAccountName=$($out.cosmosAccountName.value) logicAppName=$logicApp -o none
+az container stop @sub -g $ResourceGroup -n reporting-job -o none
+
 Step 'Reading the workflow trigger URL'
 $callbackUri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Web/sites/$logicApp" +
   "/hostruntime/runtime/webhooks/workflow/api/management/workflows/$WorkflowName/triggers/When_an_alert_fires/listCallbackUrl?api-version=2018-11-01"
@@ -115,6 +119,12 @@ for ($i = 1; $i -le 12 -and -not $triggerUrl; $i++) {
   if (-not $triggerUrl) { Write-Host "  workflow runtime still starting, retry $i/12 in 15s"; Start-Sleep 15 }
 }
 if (-not $triggerUrl) { throw "Could not read the trigger URL. Open $WorkflowName in the portal, check it saved without errors, and rerun." }
+
+$workflowsUri = $callbackUri -replace '/workflows/.*$', '/workflows?api-version=2018-11-01'
+foreach ($wf in (az rest @sub --method get --uri $workflowsUri -o json | ConvertFrom-Json)) {
+  if ($wf.health.state -ne 'Healthy') { throw "Workflow $($wf.name) was rejected: $($wf.health.errorMessage.error.message)" }
+  Write-Host "  workflow $($wf.name): Healthy"
+}
 
 Step 'Infrastructure, pass 2 (action group calls the workflow)'
 $out = Deploy-Infra $triggerUrl

@@ -1,4 +1,5 @@
 // Query behind the log search alert rule (see infra/main.bicep).
-// The rule counts rows per 5-minute window and compares the count with a dynamic threshold.
+// Counts failed requests to the web app only, so errors from other services do not fire it.
 AppRequests
+| where AppRoleName == '<webAppName>'
 | where Success == false

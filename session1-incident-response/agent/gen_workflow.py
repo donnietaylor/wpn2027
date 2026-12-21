@@ -4,7 +4,7 @@ Usage (from session1-incident-response/):
     python agent/gen_workflow.py              # writes agent/workflow.json (agent included)
     python agent/gen_workflow.py --placeholder  # writes agent/workflow-placeholder.json
 
-The full workflow has a real Agent action named Investigate with three read-only tools.
+The full workflow has a real Agent action named Investigate with read-only tools.
 The placeholder variant swaps the agent for a Compose that returns a fixed low-confidence verdict,
 so the trigger, gate, verify and Teams steps can be tested (or the agent built live on stage).
 Both variants read the verdict the same way, so the rest of the workflow is identical.
@@ -111,7 +111,9 @@ verdict_schema = json.load(open(os.path.join(HERE, "verdict-schema.json")))
 def read_kql(name):
     """KQL file without its // comment lines."""
     text = open(os.path.join(ROOT, "kql", name)).read()
-    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("//")).strip()
+    text = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("//")).strip()
+    return text.replace("<webAppName>", "@{last(split(appsetting('IR_TARGET_WEBAPP_ID'), '/'))}").replace(
+        "<logicAppName>", "@{appsetting('WEBSITE_SITE_NAME')}")
 
 
 def system_prompt():
@@ -123,26 +125,63 @@ ARM = "https://management.azure.com"
 SUB = "@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}"
 RG = "@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}"
 
+NO_INPUT = {"type": "object", "properties": {}}
+RG_ID = f"{ARM}/subscriptions/{SUB}/resourceGroups/{RG}"
+
+
+def metric(name, aggregation, split_by, run_after=None):
+    queries = {
+        "api-version": "2023-10-01",
+        "metricnames": name,
+        "aggregation": aggregation,
+        "interval": "PT1M",
+        "timespan": "@{addMinutes(utcNow(), -10)}/@{utcNow()}",
+    }
+    if split_by:
+        queries["$filter"] = f"{split_by} eq '*'"
+    action = {
+        "type": "Http",
+        "inputs": {
+            "method": "GET",
+            "uri": f"{ARM}@{{appsetting('IR_DATABASE_ID')}}/providers/Microsoft.Insights/metrics",
+            "queries": queries,
+            "authentication": MSI_ARM,
+        },
+    }
+    if run_after:
+        action["runAfter"] = {run_after: SUCCEEDED}
+    return action
+
+
 AGENT_TOOLS = {
-    "query_failed_requests": {
-        "description": "Returns failed requests to the web app from the last 30 minutes, grouped by result code and operation, with sample error messages. Takes no input.",
-        "agentParameterSchema": {"type": "object", "properties": {}},
+    "get_log_summary": {
+        "description": "Errors, warnings and events from every service in the last 10 minutes, grouped by service and message with counts and first and last time. Takes no input.",
+        "agentParameterSchema": NO_INPUT,
+        "actions": {"Summarize_logs": {k: v for k, v in la_query(read_kql("03-agent-log-summary-tool.kql"), {}).items() if k != "runAfter"}},
+    },
+    "get_database_health": {
+        "description": "Health of the Cosmos DB database in the last 10 minutes, per minute: percentage of throughput used, request units used by each collection, and requests by status code. Also lists who called the database and what it cost, if those logs have arrived. Takes no input.",
+        "agentParameterSchema": NO_INPUT,
         "actions": {
-            "Query_failed_requests": {
-                "type": "Http",
+            "Throughput_used_percent": metric("NormalizedRUConsumption", "Maximum", None),
+            "Request_units_by_collection": metric("TotalRequestUnits", "Total", "CollectionName", "Throughput_used_percent"),
+            "Requests_by_status": metric("TotalRequests", "Count", "StatusCode", "Request_units_by_collection"),
+            "Database_callers": la_query(read_kql("04-agent-database-callers-tool.kql"), {"Requests_by_status": SUCCEEDED}),
+            "Database_result": {
+                "type": "Compose",
                 "inputs": {
-                    "method": "POST",
-                    "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
-                    "headers": {"Content-Type": "application/json"},
-                    "body": {"query": read_kql("03-agent-failed-requests-tool.kql")},
-                    "authentication": MSI_LA,
+                    "throughputUsedPercent": "@body('Throughput_used_percent')?['value']?[0]?['timeseries']",
+                    "requestUnitsByCollection": "@body('Request_units_by_collection')?['value']?[0]?['timeseries']",
+                    "requestsByStatusCode": "@body('Requests_by_status')?['value']?[0]?['timeseries']",
+                    "callers": "@body('Database_callers')?['tables']",
                 },
-            }
+                "runAfter": {"Database_callers": SUCCEEDED},
+            },
         },
     },
     "list_recent_changes": {
-        "description": "Lists changes to the web app in the last 2 hours: Azure Activity Log operations (who changed what, for example app settings writes, restarts, slot swaps) and Azure Resource Graph property changes. Takes no input.",
-        "agentParameterSchema": {"type": "object", "properties": {}},
+        "description": "Azure operations in the resource group in the last 20 minutes, newest first: what was created, changed, started or stopped, when, and by whom. Very recent operations can take a few minutes to show up. Takes no input.",
+        "agentParameterSchema": NO_INPUT,
         "actions": {
             "Get_activity_log": {
                 "type": "Http",
@@ -151,87 +190,78 @@ AGENT_TOOLS = {
                     "uri": f"{ARM}/subscriptions/{SUB}/providers/Microsoft.Insights/eventtypes/management/values",
                     "queries": {
                         "api-version": "2015-04-01",
-                        "$filter": f"eventTimestamp ge '@{{addHours(utcNow(), -2)}}' and eventTimestamp le '@{{utcNow()}}' and resourceGroupName eq '{RG}'",
+                        "$filter": f"eventTimestamp ge '@{{addMinutes(utcNow(), -20)}}' and eventTimestamp le '@{{utcNow()}}' and resourceGroupName eq '{RG}'",
                         "$select": "eventTimestamp,operationName,caller,status,resourceId",
                     },
                     "authentication": MSI_ARM,
                 },
             },
-            "Only_this_web_app": {
+            "Only_completed": {
                 "type": "Query",
                 "inputs": {
                     "from": "@body('Get_activity_log')?['value']",
-                    "where": "@startsWith(toLower(item()?['resourceId']), toLower(appsetting('IR_TARGET_WEBAPP_ID')))",
+                    "where": "@equals(item()?['status']?['value'], 'Succeeded')",
                 },
                 "runAfter": {"Get_activity_log": SUCCEEDED},
             },
-            "Get_resource_changes": {
-                "type": "Http",
-                "inputs": {
-                    "method": "POST",
-                    "uri": f"{ARM}/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01",
-                    "headers": {"Content-Type": "application/json"},
-                    "body": {
-                        "subscriptions": [SUB],
-                        "query": read_kql("04-agent-recent-changes-tool.kql").replace("<webAppId>", "@{appsetting('IR_TARGET_WEBAPP_ID')}"),
-                    },
-                    "authentication": MSI_ARM,
-                },
-                "runAfter": {"Only_this_web_app": SUCCEEDED},
-            },
-            "Slim_activity_log": {
+            "Changes_result": {
                 "type": "Select",
                 "inputs": {
-                    "from": "@body('Only_this_web_app')",
+                    "from": "@take(body('Only_completed'), 40)",
                     "select": {
                         "time": "@item()?['eventTimestamp']",
                         "operation": "@item()?['operationName']?['value']",
-                        "status": "@item()?['status']?['value']",
+                        "resource": "@last(split(item()?['resourceId'], '/'))",
                         "caller": "@item()?['caller']",
-                        "resourceId": "@item()?['resourceId']",
                     },
                 },
-                "runAfter": {"Get_resource_changes": SUCCEEDED},
-            },
-            "Changes_result": {
-                "type": "Compose",
-                "inputs": {
-                    "activityLog": "@body('Slim_activity_log')",
-                    "resourceChanges": "@body('Get_resource_changes')?['data']",
-                },
-                "runAfter": {"Slim_activity_log": SUCCEEDED},
+                "runAfter": {"Only_completed": SUCCEEDED},
             },
         },
     },
-    "compare_app_config": {
-        "description": "Returns only the APP_CONFIG app setting from the production slot and from the staging slot (the known-good copy) so they can be compared. Takes no input.",
-        "agentParameterSchema": {"type": "object", "properties": {}},
+    "list_resources": {
+        "description": "Every resource in the resource group: name and type. Takes no input.",
+        "agentParameterSchema": NO_INPUT,
         "actions": {
-            "List_production_settings": {
+            "Get_resources": {
+                "type": "Http",
+                "inputs": {"method": "GET", "uri": f"{RG_ID}/resources?api-version=2021-04-01", "authentication": MSI_ARM},
+            },
+            "Resources_result": {
+                "type": "Select",
+                "inputs": {
+                    "from": "@body('Get_resources')?['value']",
+                    "select": {"name": "@item()?['name']", "type": "@item()?['type']"},
+                },
+                "runAfter": {"Get_resources": SUCCEEDED},
+            },
+        },
+    },
+    "get_container_state": {
+        "description": "Whether one container group is running or stopped, and when it last started. Needs the container group's name, from list_resources.",
+        "agentParameterSchema": {
+            "type": "object",
+            "properties": {"containerName": {"type": "string", "description": "Exact name of the container group"}},
+            "required": ["containerName"],
+        },
+        "actions": {
+            "Get_container": {
                 "type": "Http",
                 "inputs": {
-                    "method": "POST",
-                    "uri": f"{ARM}{WEBAPP}/config/appsettings/list?api-version=2023-12-01",
+                    "method": "GET",
+                    "uri": f"{RG_ID}/providers/Microsoft.ContainerInstance/containerGroups/@{{agentParameters('containerName')}}?api-version=2023-05-01",
                     "authentication": MSI_ARM,
                 },
             },
-            "List_staging_settings": {
-                "type": "Http",
-                "inputs": {
-                    "method": "POST",
-                    "uri": f"{ARM}{WEBAPP}/slots/staging/config/appsettings/list?api-version=2023-12-01",
-                    "authentication": MSI_ARM,
-                },
-                "runAfter": {"List_production_settings": SUCCEEDED},
-            },
-            "Config_result": {
+            "Container_result": {
                 "type": "Compose",
-                "description": "Only APP_CONFIG reaches the model; other settings and secrets never do.",
+                "description": "Only the state reaches the model, not the container's settings.",
                 "inputs": {
-                    "production": "@{body('List_production_settings')?['properties']?['APP_CONFIG']}",
-                    "staging": "@{body('List_staging_settings')?['properties']?['APP_CONFIG']}",
+                    "name": "@body('Get_container')?['name']",
+                    "groupState": "@body('Get_container')?['properties']?['instanceView']?['state']",
+                    "currentState": "@body('Get_container')?['properties']?['containers']?[0]?['properties']?['instanceView']?['currentState']",
                 },
-                "runAfter": {"List_staging_settings": SUCCEEDED},
+                "runAfter": {"Get_container": SUCCEEDED},
             },
         },
     },
@@ -247,6 +277,7 @@ if args.placeholder:
                 "evidence": ["Placeholder: replace this Compose with the Agent action"],
                 "confidence": "low",
                 "action": "escalate",
+                "target": "",
             })
         },
         "runAfter": {"Only_fired_alerts": SUCCEEDED},
@@ -254,7 +285,7 @@ if args.placeholder:
 else:
     investigate = {
         "type": "Agent",
-        "description": "Reads the alert, calls three read-only tools, and returns a JSON verdict. It cannot change anything; remediation happens later behind the Gate.",
+        "description": "Reads the alert, calls read-only tools, and returns a JSON verdict. It cannot change anything; remediation happens later behind the Gate.",
         "inputs": {
             "parameters": {
                 "deploymentId": args.model,
@@ -274,7 +305,7 @@ else:
             "modelConfigurations": {"model1": {"referenceName": "agent"}},
         },
         "tools": AGENT_TOOLS,
-        "limit": {"count": 10, "timeout": "PT10M"},
+        "limit": {"count": 15, "timeout": "PT5M"},
         "runAfter": {"Only_fired_alerts": SUCCEEDED},
     }
 
@@ -368,16 +399,17 @@ wf = {
             },
             "Agent_did_not_answer": agent_failed_branch(),
             "Count_recent_actions": la_query(
-                "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action != 'escalate' | count",
+                "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action == 'stopContainer' and Outcome != 'escalated' | count",
                 {"Parse_verdict": SUCCEEDED},
             ),
             "Gate": {
                 "type": "If",
-                "description": "Act only on high confidence, an allow-listed action, the kill switch off, and under the hourly action cap.",
+                "description": "Act only on high confidence, an allow-listed action and target, the kill switch off, and under the hourly action cap.",
                 "expression": {
                     "and": [
                         {"equals": [f"@{V}?['confidence']", "high"]},
                         {"contains": ["@split(appsetting('IR_ALLOWED_ACTIONS'), ',')", f"@{V}?['action']"]},
+                        {"contains": ["@split(appsetting('IR_STOPPABLE_CONTAINERS'), ',')", f"@{V}?['target']"]},
                         {"equals": ["@toLower(appsetting('IR_KILL_SWITCH'))", "false"]},
                         {"less": [
                             "@coalesce(body('Count_recent_actions')?['tables']?[0]?['rows']?[0]?[0], 0)",
@@ -390,68 +422,17 @@ wf = {
                         "type": "Switch",
                         "expression": f"@{V}?['action']",
                         "cases": {
-                            "Restart": {
-                                "case": "restart",
+                            "Stop_container": {
+                                "case": "stopContainer",
                                 "actions": {
-                                    "Restart_app": {
+                                    "Stop_the_container": {
                                         "type": "Http",
                                         "inputs": {
                                             "method": "POST",
-                                            "uri": f"https://management.azure.com{WEBAPP}/restart?api-version=2023-12-01",
+                                            "uri": f"{RG_ID}/providers/Microsoft.ContainerInstance/containerGroups/@{{{V}?['target']}}/stop?api-version=2023-05-01",
                                             "authentication": MSI_ARM,
                                         },
                                     }
-                                },
-                            },
-                            "Swap_slot": {
-                                "case": "swapSlot",
-                                "actions": {
-                                    "Swap_slot_back": {
-                                        "type": "Http",
-                                        "inputs": {
-                                            "method": "POST",
-                                            "uri": f"https://management.azure.com{WEBAPP}/slotsswap?api-version=2023-12-01",
-                                            "headers": {"Content-Type": "application/json"},
-                                            "body": {"targetSlot": "staging", "preserveVnet": True},
-                                            "authentication": MSI_ARM,
-                                        },
-                                    }
-                                },
-                            },
-                            "Restore_setting": {
-                                "case": "restoreSetting",
-                                "actions": {
-                                    "Read_production_settings": {
-                                        "type": "Http",
-                                        "inputs": {
-                                            "method": "POST",
-                                            "uri": f"https://management.azure.com{WEBAPP}/config/appsettings/list?api-version=2023-12-01",
-                                            "authentication": MSI_ARM,
-                                        },
-                                    },
-                                    "Read_staging_settings": {
-                                        "type": "Http",
-                                        "inputs": {
-                                            "method": "POST",
-                                            "uri": f"https://management.azure.com{WEBAPP}/slots/staging/config/appsettings/list?api-version=2023-12-01",
-                                            "authentication": MSI_ARM,
-                                        },
-                                        "runAfter": {"Read_production_settings": SUCCEEDED},
-                                    },
-                                    "Write_known_good_APP_CONFIG": {
-                                        "type": "Http",
-                                        "description": "Copies APP_CONFIG from the staging slot (known good) to production. Only this one setting changes.",
-                                        "inputs": {
-                                            "method": "PUT",
-                                            "uri": f"https://management.azure.com{WEBAPP}/config/appsettings?api-version=2023-12-01",
-                                            "headers": {"Content-Type": "application/json"},
-                                            "body": {
-                                                "properties": "@setProperty(body('Read_production_settings')?['properties'], 'APP_CONFIG', body('Read_staging_settings')?['properties']?['APP_CONFIG'])"
-                                            },
-                                            "authentication": MSI_ARM,
-                                        },
-                                        "runAfter": {"Read_staging_settings": SUCCEEDED},
-                                    },
                                 },
                             },
                         },
@@ -459,15 +440,15 @@ wf = {
                     },
                     "Wait_until_healthy": {
                         "type": "Until",
-                        "description": "Checks every 30 seconds, for up to 8 minutes. An app setting change restarts the app, which takes a minute or more, and the 90-second window has to clear the failures from before the fix.",
+                        "description": "Checks every 20 seconds, for up to 8 minutes, until the last minute of requests is healthy.",
                         "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
-                        "limit": {"count": 16, "timeout": "PT8M"},
+                        "limit": {"count": 24, "timeout": "PT8M"},
                         "actions": {
-                            "Wait_30_seconds": {
+                            "Wait_20_seconds": {
                                 "type": "Wait",
-                                "inputs": {"interval": {"count": 30, "unit": "Second"}},
+                                "inputs": {"interval": {"count": 20, "unit": "Second"}},
                             },
-                            "Verify_failure_rate": la_query(read_kql("05-verify-failure-rate.kql"), {"Wait_30_seconds": SUCCEEDED}),
+                            "Verify_failure_rate": la_query(read_kql("05-verify-failure-rate.kql"), {"Wait_20_seconds": SUCCEEDED}),
                         },
                         "runAfter": {"Remediate": SUCCEEDED},
                     },
@@ -477,16 +458,17 @@ wf = {
                         "actions": {
                             "Close_alert": {
                                 "type": "Http",
+                                "description": "Uses the alert's address under the resource it fired on, so rights on the resource group are enough.",
                                 "inputs": {
                                     "method": "POST",
-                                    "uri": f"https://management.azure.com@{{{ESS}?['alertId']}}/changestate?api-version=2019-05-05-preview&newState=Closed",
+                                    "uri": f"https://management.azure.com@{{{ESS}?['alertTargetIDs']?[0]}}/providers/Microsoft.AlertsManagement/alerts/@{{last(split({ESS}?['alertId'], '/'))}}/changestate?api-version=2019-05-05-preview&newState=Closed",
                                     "authentication": MSI_ARM,
                                 },
                             },
                             "Post_fixed": teams("Post_fixed_card", "Fixed automatically", "Good", [
                                 f"Alert: @{{{ESS}?['alertRule']}}",
                                 f"Root cause: @{{{V}?['rootCause']}}",
-                                f"Action: @{{{V}?['action']}}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                f"Action: @{{{V}?['action']}} @{{{V}?['target']}}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
                             ], {"Close_alert": ["Succeeded", "Failed"]}),  # a replayed test alert cannot be closed; still report and audit
                             "Audit_fixed": audit("fixed", {"Post_fixed": SUCCEEDED}),
                         },
@@ -495,7 +477,7 @@ wf = {
                                 "Post_fix_failed": teams("Post_fix_failed_card", "Fix did not hold: a human is needed", "Attention", [
                                     f"Alert: @{{{ESS}?['alertRule']}}",
                                     f"Root cause guess: @{{{V}?['rootCause']}} (confidence: @{{{V}?['confidence']}})",
-                                    f"Action taken: @{{{V}?['action']}}. The app is still not healthy.",
+                                    f"Action taken: @{{{V}?['action']}} @{{{V}?['target']}}. The app is still not healthy.",
                                 ], {}),
                                 "Audit_fix_failed": audit("fix-failed", {"Post_fix_failed": SUCCEEDED}),
                             }
@@ -508,7 +490,7 @@ wf = {
                         "Post_escalation": teams("Post_escalation_card", "Needs a human", "Warning", [
                             f"Alert: @{{{ESS}?['alertRule']}}",
                             f"Root cause guess: @{{{V}?['rootCause']}} (confidence: @{{{V}?['confidence']}})",
-                            f"Proposed action: @{{{V}?['action']}}. The gate did not allow it to run automatically.",
+                            f"Proposed action: @{{{V}?['action']}} @{{{V}?['target']}}. The gate did not allow it to run automatically.",
                             f"Evidence: @{{join({V}?['evidence'], '; ')}}",
                         ], {}),
                         "Audit_escalated": audit("escalated", {"Post_escalation": SUCCEEDED}),

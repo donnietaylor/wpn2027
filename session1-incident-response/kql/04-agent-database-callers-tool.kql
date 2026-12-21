@@ -1,0 +1,10 @@
+// Part of the agent tool "get_database_health": who is calling the database and what it costs.
+// The empty table keeps the query valid before the first Cosmos DB logs arrive.
+union isfuzzy=true
+  (datatable(TimeGenerated: datetime, StatusCode: int, RequestCharge: real, UserAgent: string, CollectionName: string, OperationName: string) []),
+  (CDBDataPlaneRequests | project TimeGenerated, StatusCode, RequestCharge, UserAgent, CollectionName, OperationName)
+| where TimeGenerated > ago(10m)
+| summarize Requests = count(), Throttled = countif(StatusCode == 429), RequestUnits = round(sum(todouble(RequestCharge)), 0),
+    FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+    by Caller = UserAgent, Collection = CollectionName, Operation = OperationName
+| top 20 by RequestUnits desc

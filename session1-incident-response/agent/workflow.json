@@ -80,14 +80,14 @@
       },
       "Investigate": {
         "type": "Agent",
-        "description": "Reads the alert, calls three read-only tools, and returns a JSON verdict. It cannot change anything; remediation happens later behind the Gate.",
+        "description": "Reads the alert, calls read-only tools, and returns a JSON verdict. It cannot change anything; remediation happens later behind the Gate.",
         "inputs": {
           "parameters": {
             "deploymentId": "gpt-5-mini",
             "messages": [
               {
                 "role": "system",
-                "content": "You are an incident responder for one Azure web app. An Azure Monitor alert has fired for it.\nUse only your tools. Never guess at changes you did not see in tool output.\n\nSteps:\n1. Read the alert you were given (rule name, severity, fired time).\n2. Call query_failed_requests to see what is failing and the sample errors.\n3. Call list_recent_changes to see Activity Log operations and resource changes in the last 2 hours.\n4. Call compare_app_config to compare APP_CONFIG on the production slot with the staging slot.\n\nPick the single most likely root cause, then pick one action:\n- restoreSetting: APP_CONFIG on production differs from staging and the errors point to configuration.\n- swapSlot: a slot swap or deployment happened just before the failures started.\n- restart: the errors point to a hung or unhealthy process and nothing changed.\n- escalate: anything else, or when the evidence is weak or conflicting.\n\nConfidence is high only when a change and the errors clearly line up in time and in kind.\n\nReply with JSON only, no other text:\n{\"rootCause\": \"<one sentence>\", \"evidence\": [\"<fact from a tool>\", \"...\"], \"confidence\": \"low|medium|high\", \"action\": \"restart|swapSlot|restoreSetting|escalate\"}"
+                "content": "You are an incident responder for a small Azure environment with several services. An Azure Monitor alert has fired.\nUse only your tools. Never state something you did not see in tool output.\n\nThe service that is failing is often not what caused the failure. The logs also contain errors, warnings and events that have nothing to do with this incident.\n\nWork like this:\n1. Find out what is failing, how, and when it started.\n2. Find out what the failing service depends on, and check the health of that dependency.\n3. If a dependency is unhealthy, find out who or what is putting it in that state.\n4. Check what changed or started shortly before the failures. A change that is close in time is only a suspect: it needs evidence that connects it to the errors.\n5. Rule out other suspects and unrelated errors, and say why in the evidence.\n\nThen pick one action:\n- stopContainer: one running container is causing the failure and stopping it would end it. Set target to the container group's exact name.\n- escalate: anything else, or when the evidence is weak or conflicting. Set target to an empty string.\n\nConfidence is high only when timing and at least one direct measurement both connect the cause to the failure.\n\nReply with JSON only, no other text:\n{\"rootCause\": \"<one or two sentences>\", \"evidence\": [\"<fact from a tool>\", \"...\"], \"confidence\": \"low|medium|high\", \"action\": \"stopContainer|escalate\", \"target\": \"<container group name or empty>\"}"
               },
               {
                 "role": "user",
@@ -114,14 +114,14 @@
           }
         },
         "tools": {
-          "query_failed_requests": {
-            "description": "Returns failed requests to the web app from the last 30 minutes, grouped by result code and operation, with sample error messages. Takes no input.",
+          "get_log_summary": {
+            "description": "Errors, warnings and events from every service in the last 10 minutes, grouped by service and message with counts and first and last time. Takes no input.",
             "agentParameterSchema": {
               "type": "object",
               "properties": {}
             },
             "actions": {
-              "Query_failed_requests": {
+              "Summarize_logs": {
                 "type": "Http",
                 "inputs": {
                   "method": "POST",
@@ -130,7 +130,7 @@
                     "Content-Type": "application/json"
                   },
                   "body": {
-                    "query": "AppRequests\n| where TimeGenerated > ago(30m)\n| where Success == false\n| summarize Failures = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)\n    by ResultCode, Name, AppRoleName\n| join kind=leftouter (\n    AppTraces\n    | where TimeGenerated > ago(30m)\n    | where SeverityLevel >= 3 or Message has \"failed\"\n    | summarize SampleErrors = make_set(Message, 5) by AppRoleName\n  ) on AppRoleName\n| project FirstSeen, LastSeen, Failures, ResultCode, Name, SampleErrors\n| order by Failures desc"
+                    "query": "let since = ago(10m);\nunion\n  (AppRequests | where TimeGenerated > since and Success == false\n    | project TimeGenerated, Service = AppRoleName, Kind = \"failed request\", Detail = strcat(Name, \" returned \", ResultCode)),\n  (AppDependencies | where TimeGenerated > since and Success == false\n    | project TimeGenerated, Service = AppRoleName, Kind = \"failed outgoing call\", Detail = strcat(\"call to \", Target, \" returned \", ResultCode)),\n  (AppExceptions | where TimeGenerated > since\n    | project TimeGenerated, Service = AppRoleName, Kind = \"exception\", Detail = strcat(ExceptionType, \": \", substring(OuterMessage, 0, 200))),\n  (AppTraces | where TimeGenerated > since and SeverityLevel >= 1\n    | project TimeGenerated, Service = AppRoleName, Kind = case(SeverityLevel >= 3, \"error log\", SeverityLevel == 2, \"warning log\", \"info log\"), Detail = substring(Message, 0, 250))\n| where Service != '@{appsetting('WEBSITE_SITE_NAME')}'\n| summarize Count = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by Service, Kind, Detail\n| top 40 by LastSeen desc"
                   },
                   "authentication": {
                     "type": "ManagedServiceIdentity",
@@ -140,8 +140,119 @@
               }
             }
           },
+          "get_database_health": {
+            "description": "Health of the Cosmos DB database in the last 10 minutes, per minute: percentage of throughput used, request units used by each collection, and requests by status code. Also lists who called the database and what it cost, if those logs have arrived. Takes no input.",
+            "agentParameterSchema": {
+              "type": "object",
+              "properties": {}
+            },
+            "actions": {
+              "Throughput_used_percent": {
+                "type": "Http",
+                "inputs": {
+                  "method": "GET",
+                  "uri": "https://management.azure.com@{appsetting('IR_DATABASE_ID')}/providers/Microsoft.Insights/metrics",
+                  "queries": {
+                    "api-version": "2023-10-01",
+                    "metricnames": "NormalizedRUConsumption",
+                    "aggregation": "Maximum",
+                    "interval": "PT1M",
+                    "timespan": "@{addMinutes(utcNow(), -10)}/@{utcNow()}"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                }
+              },
+              "Request_units_by_collection": {
+                "type": "Http",
+                "inputs": {
+                  "method": "GET",
+                  "uri": "https://management.azure.com@{appsetting('IR_DATABASE_ID')}/providers/Microsoft.Insights/metrics",
+                  "queries": {
+                    "api-version": "2023-10-01",
+                    "metricnames": "TotalRequestUnits",
+                    "aggregation": "Total",
+                    "interval": "PT1M",
+                    "timespan": "@{addMinutes(utcNow(), -10)}/@{utcNow()}",
+                    "$filter": "CollectionName eq '*'"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                },
+                "runAfter": {
+                  "Throughput_used_percent": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Requests_by_status": {
+                "type": "Http",
+                "inputs": {
+                  "method": "GET",
+                  "uri": "https://management.azure.com@{appsetting('IR_DATABASE_ID')}/providers/Microsoft.Insights/metrics",
+                  "queries": {
+                    "api-version": "2023-10-01",
+                    "metricnames": "TotalRequests",
+                    "aggregation": "Count",
+                    "interval": "PT1M",
+                    "timespan": "@{addMinutes(utcNow(), -10)}/@{utcNow()}",
+                    "$filter": "StatusCode eq '*'"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                },
+                "runAfter": {
+                  "Request_units_by_collection": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Database_callers": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
+                  "headers": {
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "query": "union isfuzzy=true\n  (datatable(TimeGenerated: datetime, StatusCode: int, RequestCharge: real, UserAgent: string, CollectionName: string, OperationName: string) []),\n  (CDBDataPlaneRequests | project TimeGenerated, StatusCode, RequestCharge, UserAgent, CollectionName, OperationName)\n| where TimeGenerated > ago(10m)\n| summarize Requests = count(), Throttled = countif(StatusCode == 429), RequestUnits = round(sum(todouble(RequestCharge)), 0),\n    FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)\n    by Caller = UserAgent, Collection = CollectionName, Operation = OperationName\n| top 20 by RequestUnits desc"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://api.loganalytics.io"
+                  }
+                },
+                "runAfter": {
+                  "Requests_by_status": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Database_result": {
+                "type": "Compose",
+                "inputs": {
+                  "throughputUsedPercent": "@body('Throughput_used_percent')?['value']?[0]?['timeseries']",
+                  "requestUnitsByCollection": "@body('Request_units_by_collection')?['value']?[0]?['timeseries']",
+                  "requestsByStatusCode": "@body('Requests_by_status')?['value']?[0]?['timeseries']",
+                  "callers": "@body('Database_callers')?['tables']"
+                },
+                "runAfter": {
+                  "Database_callers": [
+                    "Succeeded"
+                  ]
+                }
+              }
+            }
+          },
           "list_recent_changes": {
-            "description": "Lists changes to the web app in the last 2 hours: Azure Activity Log operations (who changed what, for example app settings writes, restarts, slot swaps) and Azure Resource Graph property changes. Takes no input.",
+            "description": "Azure operations in the resource group in the last 20 minutes, newest first: what was created, changed, started or stopped, when, and by whom. Very recent operations can take a few minutes to show up. Takes no input.",
             "agentParameterSchema": {
               "type": "object",
               "properties": {}
@@ -154,7 +265,7 @@
                   "uri": "https://management.azure.com/subscriptions/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}/providers/Microsoft.Insights/eventtypes/management/values",
                   "queries": {
                     "api-version": "2015-04-01",
-                    "$filter": "eventTimestamp ge '@{addHours(utcNow(), -2)}' and eventTimestamp le '@{utcNow()}' and resourceGroupName eq '@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}'",
+                    "$filter": "eventTimestamp ge '@{addMinutes(utcNow(), -20)}' and eventTimestamp le '@{utcNow()}' and resourceGroupName eq '@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}'",
                     "$select": "eventTimestamp,operationName,caller,status,resourceId"
                   },
                   "authentication": {
@@ -163,11 +274,11 @@
                   }
                 }
               },
-              "Only_this_web_app": {
+              "Only_completed": {
                 "type": "Query",
                 "inputs": {
                   "from": "@body('Get_activity_log')?['value']",
-                  "where": "@startsWith(toLower(item()?['resourceId']), toLower(appsetting('IR_TARGET_WEBAPP_ID')))"
+                  "where": "@equals(item()?['status']?['value'], 'Succeeded')"
                 },
                 "runAfter": {
                   "Get_activity_log": [
@@ -175,106 +286,96 @@
                   ]
                 }
               },
-              "Get_resource_changes": {
-                "type": "Http",
-                "inputs": {
-                  "method": "POST",
-                  "uri": "https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01",
-                  "headers": {
-                    "Content-Type": "application/json"
-                  },
-                  "body": {
-                    "subscriptions": [
-                      "@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}"
-                    ],
-                    "query": "resourcechanges\n| extend changeTime = todatetime(properties.changeAttributes.timestamp),\n         targetResourceId = tostring(properties.targetResourceId),\n         changeType = tostring(properties.changeType),\n         changedBy = tostring(properties.changeAttributes.changedBy),\n         changes = properties.changes\n| where changeTime > ago(2h)\n| where targetResourceId startswith '@{appsetting('IR_TARGET_WEBAPP_ID')}'\n| project changeTime, targetResourceId, changeType, changedBy, changes\n| order by changeTime desc\n| take 20"
-                  },
-                  "authentication": {
-                    "type": "ManagedServiceIdentity",
-                    "audience": "https://management.azure.com"
-                  }
-                },
-                "runAfter": {
-                  "Only_this_web_app": [
-                    "Succeeded"
-                  ]
-                }
-              },
-              "Slim_activity_log": {
+              "Changes_result": {
                 "type": "Select",
                 "inputs": {
-                  "from": "@body('Only_this_web_app')",
+                  "from": "@take(body('Only_completed'), 40)",
                   "select": {
                     "time": "@item()?['eventTimestamp']",
                     "operation": "@item()?['operationName']?['value']",
-                    "status": "@item()?['status']?['value']",
-                    "caller": "@item()?['caller']",
-                    "resourceId": "@item()?['resourceId']"
+                    "resource": "@last(split(item()?['resourceId'], '/'))",
+                    "caller": "@item()?['caller']"
                   }
                 },
                 "runAfter": {
-                  "Get_resource_changes": [
-                    "Succeeded"
-                  ]
-                }
-              },
-              "Changes_result": {
-                "type": "Compose",
-                "inputs": {
-                  "activityLog": "@body('Slim_activity_log')",
-                  "resourceChanges": "@body('Get_resource_changes')?['data']"
-                },
-                "runAfter": {
-                  "Slim_activity_log": [
+                  "Only_completed": [
                     "Succeeded"
                   ]
                 }
               }
             }
           },
-          "compare_app_config": {
-            "description": "Returns only the APP_CONFIG app setting from the production slot and from the staging slot (the known-good copy) so they can be compared. Takes no input.",
+          "list_resources": {
+            "description": "Every resource in the resource group: name and type. Takes no input.",
             "agentParameterSchema": {
               "type": "object",
               "properties": {}
             },
             "actions": {
-              "List_production_settings": {
+              "Get_resources": {
                 "type": "Http",
                 "inputs": {
-                  "method": "POST",
-                  "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings/list?api-version=2023-12-01",
+                  "method": "GET",
+                  "uri": "https://management.azure.com/subscriptions/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}/resourceGroups/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}/resources?api-version=2021-04-01",
                   "authentication": {
                     "type": "ManagedServiceIdentity",
                     "audience": "https://management.azure.com"
                   }
                 }
               },
-              "List_staging_settings": {
-                "type": "Http",
+              "Resources_result": {
+                "type": "Select",
                 "inputs": {
-                  "method": "POST",
-                  "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slots/staging/config/appsettings/list?api-version=2023-12-01",
-                  "authentication": {
-                    "type": "ManagedServiceIdentity",
-                    "audience": "https://management.azure.com"
+                  "from": "@body('Get_resources')?['value']",
+                  "select": {
+                    "name": "@item()?['name']",
+                    "type": "@item()?['type']"
                   }
                 },
                 "runAfter": {
-                  "List_production_settings": [
+                  "Get_resources": [
                     "Succeeded"
                   ]
                 }
+              }
+            }
+          },
+          "get_container_state": {
+            "description": "Whether one container group is running or stopped, and when it last started. Needs the container group's name, from list_resources.",
+            "agentParameterSchema": {
+              "type": "object",
+              "properties": {
+                "containerName": {
+                  "type": "string",
+                  "description": "Exact name of the container group"
+                }
               },
-              "Config_result": {
-                "type": "Compose",
-                "description": "Only APP_CONFIG reaches the model; other settings and secrets never do.",
+              "required": [
+                "containerName"
+              ]
+            },
+            "actions": {
+              "Get_container": {
+                "type": "Http",
                 "inputs": {
-                  "production": "@{body('List_production_settings')?['properties']?['APP_CONFIG']}",
-                  "staging": "@{body('List_staging_settings')?['properties']?['APP_CONFIG']}"
+                  "method": "GET",
+                  "uri": "https://management.azure.com/subscriptions/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}/resourceGroups/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}/providers/Microsoft.ContainerInstance/containerGroups/@{agentParameters('containerName')}?api-version=2023-05-01",
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                }
+              },
+              "Container_result": {
+                "type": "Compose",
+                "description": "Only the state reaches the model, not the container's settings.",
+                "inputs": {
+                  "name": "@body('Get_container')?['name']",
+                  "groupState": "@body('Get_container')?['properties']?['instanceView']?['state']",
+                  "currentState": "@body('Get_container')?['properties']?['containers']?[0]?['properties']?['instanceView']?['currentState']"
                 },
                 "runAfter": {
-                  "List_staging_settings": [
+                  "Get_container": [
                     "Succeeded"
                   ]
                 }
@@ -283,8 +384,8 @@
           }
         },
         "limit": {
-          "count": 10,
-          "timeout": "PT10M"
+          "count": 15,
+          "timeout": "PT5M"
         },
         "runAfter": {
           "Only_fired_alerts": [
@@ -320,18 +421,20 @@
               "action": {
                 "type": "string",
                 "enum": [
-                  "restart",
-                  "swapSlot",
-                  "restoreSetting",
+                  "stopContainer",
                   "escalate"
                 ]
+              },
+              "target": {
+                "type": "string"
               }
             },
             "required": [
               "rootCause",
               "evidence",
               "confidence",
-              "action"
+              "action",
+              "target"
             ]
           }
         },
@@ -458,7 +561,7 @@
             "Content-Type": "application/json"
           },
           "body": {
-            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action != 'escalate' | count"
+            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action == 'stopContainer' and Outcome != 'escalated' | count"
           },
           "authentication": {
             "type": "ManagedServiceIdentity",
@@ -473,7 +576,7 @@
       },
       "Gate": {
         "type": "If",
-        "description": "Act only on high confidence, an allow-listed action, the kill switch off, and under the hourly action cap.",
+        "description": "Act only on high confidence, an allow-listed action and target, the kill switch off, and under the hourly action cap.",
         "expression": {
           "and": [
             {
@@ -486,6 +589,12 @@
               "contains": [
                 "@split(appsetting('IR_ALLOWED_ACTIONS'), ',')",
                 "@body('Parse_verdict')?['action']"
+              ]
+            },
+            {
+              "contains": [
+                "@split(appsetting('IR_STOPPABLE_CONTAINERS'), ',')",
+                "@body('Parse_verdict')?['target']"
               ]
             },
             {
@@ -507,96 +616,18 @@
             "type": "Switch",
             "expression": "@body('Parse_verdict')?['action']",
             "cases": {
-              "Restart": {
-                "case": "restart",
+              "Stop_container": {
+                "case": "stopContainer",
                 "actions": {
-                  "Restart_app": {
+                  "Stop_the_container": {
                     "type": "Http",
                     "inputs": {
                       "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/restart?api-version=2023-12-01",
+                      "uri": "https://management.azure.com/subscriptions/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}/resourceGroups/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}/providers/Microsoft.ContainerInstance/containerGroups/@{body('Parse_verdict')?['target']}/stop?api-version=2023-05-01",
                       "authentication": {
                         "type": "ManagedServiceIdentity",
                         "audience": "https://management.azure.com"
                       }
-                    }
-                  }
-                }
-              },
-              "Swap_slot": {
-                "case": "swapSlot",
-                "actions": {
-                  "Swap_slot_back": {
-                    "type": "Http",
-                    "inputs": {
-                      "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slotsswap?api-version=2023-12-01",
-                      "headers": {
-                        "Content-Type": "application/json"
-                      },
-                      "body": {
-                        "targetSlot": "staging",
-                        "preserveVnet": true
-                      },
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    }
-                  }
-                }
-              },
-              "Restore_setting": {
-                "case": "restoreSetting",
-                "actions": {
-                  "Read_production_settings": {
-                    "type": "Http",
-                    "inputs": {
-                      "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings/list?api-version=2023-12-01",
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    }
-                  },
-                  "Read_staging_settings": {
-                    "type": "Http",
-                    "inputs": {
-                      "method": "POST",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slots/staging/config/appsettings/list?api-version=2023-12-01",
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    },
-                    "runAfter": {
-                      "Read_production_settings": [
-                        "Succeeded"
-                      ]
-                    }
-                  },
-                  "Write_known_good_APP_CONFIG": {
-                    "type": "Http",
-                    "description": "Copies APP_CONFIG from the staging slot (known good) to production. Only this one setting changes.",
-                    "inputs": {
-                      "method": "PUT",
-                      "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings?api-version=2023-12-01",
-                      "headers": {
-                        "Content-Type": "application/json"
-                      },
-                      "body": {
-                        "properties": "@setProperty(body('Read_production_settings')?['properties'], 'APP_CONFIG', body('Read_staging_settings')?['properties']?['APP_CONFIG'])"
-                      },
-                      "authentication": {
-                        "type": "ManagedServiceIdentity",
-                        "audience": "https://management.azure.com"
-                      }
-                    },
-                    "runAfter": {
-                      "Read_staging_settings": [
-                        "Succeeded"
-                      ]
                     }
                   }
                 }
@@ -608,18 +639,18 @@
           },
           "Wait_until_healthy": {
             "type": "Until",
-            "description": "Checks every 30 seconds, for up to 8 minutes. An app setting change restarts the app, which takes a minute or more, and the 90-second window has to clear the failures from before the fix.",
+            "description": "Checks every 20 seconds, for up to 8 minutes, until the last minute of requests is healthy.",
             "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
             "limit": {
-              "count": 16,
+              "count": 24,
               "timeout": "PT8M"
             },
             "actions": {
-              "Wait_30_seconds": {
+              "Wait_20_seconds": {
                 "type": "Wait",
                 "inputs": {
                   "interval": {
-                    "count": 30,
+                    "count": 20,
                     "unit": "Second"
                   }
                 }
@@ -633,7 +664,7 @@
                     "Content-Type": "application/json"
                   },
                   "body": {
-                    "query": "AppRequests\n| where TimeGenerated > ago(90s)\n| summarize Total = count(), Failed = countif(Success == false)\n| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)\n| extend Healthy = Total > 0 and FailureRate < 0.05"
+                    "query": "AppRequests\n| where TimeGenerated > ago(60s)\n| where AppRoleName == '@{last(split(appsetting('IR_TARGET_WEBAPP_ID'), '/'))}'\n| summarize Total = count(), Failed = countif(Success == false)\n| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)\n| extend Healthy = Total > 0 and FailureRate < 0.05"
                   },
                   "authentication": {
                     "type": "ManagedServiceIdentity",
@@ -641,7 +672,7 @@
                   }
                 },
                 "runAfter": {
-                  "Wait_30_seconds": [
+                  "Wait_20_seconds": [
                     "Succeeded"
                   ]
                 }
@@ -668,9 +699,10 @@
             "actions": {
               "Close_alert": {
                 "type": "Http",
+                "description": "Uses the alert's address under the resource it fired on, so rights on the resource group are enough.",
                 "inputs": {
                   "method": "POST",
-                  "uri": "https://management.azure.com@{triggerBody()?['data']?['essentials']?['alertId']}/changestate?api-version=2019-05-05-preview&newState=Closed",
+                  "uri": "https://management.azure.com@{triggerBody()?['data']?['essentials']?['alertTargetIDs']?[0]}/providers/Microsoft.AlertsManagement/alerts/@{last(split(triggerBody()?['data']?['essentials']?['alertId'], '/'))}/changestate?api-version=2019-05-05-preview&newState=Closed",
                   "authentication": {
                     "type": "ManagedServiceIdentity",
                     "audience": "https://management.azure.com"
@@ -730,7 +762,7 @@
                                 },
                                 {
                                   "type": "TextBlock",
-                                  "text": "Action: @{body('Parse_verdict')?['action']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                  "text": "Action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
                                   "wrap": true
                                 }
                               ]
@@ -839,7 +871,7 @@
                                   },
                                   {
                                     "type": "TextBlock",
-                                    "text": "Action taken: @{body('Parse_verdict')?['action']}. The app is still not healthy.",
+                                    "text": "Action taken: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The app is still not healthy.",
                                     "wrap": true
                                   }
                                 ]
@@ -953,7 +985,7 @@
                               },
                               {
                                 "type": "TextBlock",
-                                "text": "Proposed action: @{body('Parse_verdict')?['action']}. The gate did not allow it to run automatically.",
+                                "text": "Proposed action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The gate did not allow it to run automatically.",
                                 "wrap": true
                               },
                               {

@@ -8,11 +8,11 @@
 | --- | --- | --- |
 | Trigger | `When_an_alert_fires` | HTTP request with the common alert schema, called by the action group |
 | Filter | `Only_fired_alerts` | Resolved notifications end the run |
-| Reason | `Investigate` (Agent) | Azure OpenAI over managed identity (connection `agent` in `logicapp/connections.json`), instructions from `system-prompt.md`, the three tools in `tools.md`, at most 10 turns or 10 minutes |
+| Reason | `Investigate` (Agent) | Azure OpenAI over managed identity (connection `agent` in `logicapp/connections.json`), instructions from `system-prompt.md`, the tools in `tools.md`, at most 15 turns or 5 minutes |
 | Parse | `Parse_verdict` | `json()` of the agent's **Last Assistant Message**, `outputs('Investigate')?['lastAssistantMessage']`, checked against `verdict-schema.json` |
 | Safety net | `Agent_did_not_answer` | If the agent fails, times out, or returns an invalid verdict: Teams card and audit row, nothing changed |
-| Gate | `Gate` | High confidence, allow-listed action, kill switch off, under the hourly cap |
-| Act, verify, record | `Remediate`, `Wait_until_healthy`, `Healthy` | Restart, swap slot or restore `APP_CONFIG`; check the failure rate every 30 seconds until it is back to normal (8 minutes at most); close the alert, post to Teams, write the audit row |
+| Gate | `Gate` | High confidence, allow-listed action and target, kill switch off, under the hourly cap |
+| Act, verify, record | `Remediate`, `Wait_until_healthy`, `Healthy` | Stop the container the agent named; check the failure rate every 20 seconds until it is back to normal (8 minutes at most); close the alert, post to Teams, write the audit row |
 
 The workflow kind is `Agentic` (the **Autonomous agents** type in the portal). It is stateful, so run history is kept.
 
@@ -24,7 +24,7 @@ Deploy with `-IncludeLiveWorkflow` to get `ir-agent-live`, which has the same st
 2. Add an **Agent** action after `Only_fired_alerts` and rename it `Investigate`, so `Parse_verdict` keeps working unchanged.
 3. Connection: pick the existing `agent` connection (Azure OpenAI, managed identity). Model: the deployed `gpt-5-mini`.
 4. **Instructions for agent**: paste the prompt from `system-prompt.md`. **User instructions**: `An alert fired. Investigate it and reply with the JSON verdict only.` followed by the trigger body token.
-5. Add the three tools from `tools.md`. Each takes no agent parameters.
+5. Add the tools from `tools.md`. Only `get_container_state` takes an agent parameter.
 6. Set `Parse_verdict` to run after `Investigate`. Save.
 
 If time runs short on stage, switch to `ir-agent` (the finished copy) and walk through its run history.
@@ -45,7 +45,8 @@ Use a payload where `data.essentials.monitorCondition` is `Fired` and `alertTarg
 | Check | Source |
 | --- | --- |
 | Confidence is `high` | Agent verdict |
-| Action is in `IR_ALLOWED_ACTIONS` | App setting (default `restart,swapSlot,restoreSetting`) |
+| Action is in `IR_ALLOWED_ACTIONS` | App setting (default `stopContainer`) |
+| Target is in `IR_STOPPABLE_CONTAINERS` | App setting (default `reporting-job`) |
 | Kill switch is off | App setting `IR_KILL_SWITCH` |
 | Fewer than `IR_MAX_ACTIONS_PER_HOUR` actions in the last hour | `IncidentAudit_CL` table |
 

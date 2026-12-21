@@ -11,7 +11,7 @@ flowchart LR
     A[1 Signal<br/>App Service + App Insights<br/>to Log Analytics] --> B[2 Detect<br/>Log search alert<br/>dynamic threshold]
     B -->|action group<br/>common alert schema| C[3 Reason<br/>Logic Apps agent<br/>+ Azure OpenAI]
     C --> D{4 Gate<br/>high confidence?<br/>allow-listed?}
-    D -->|yes| E[5 Act<br/>restart / swap slot /<br/>restore setting]
+    D -->|yes| E[5 Act<br/>stop the container<br/>that caused it]
     E --> F{6 Verify<br/>failure rate normal?}
     F -->|yes| G[7 Record<br/>close alert, audit row,<br/>Teams summary]
     D -->|no| H[Human on Teams]
@@ -20,16 +20,30 @@ flowchart LR
 
 Only step 3 uses AI. The agent has read-only tools; every change runs through deterministic Logic Apps steps behind the gate.
 
+## The demo incident
+
+A small web app reads its products from Cosmos DB. A separate container, `reporting-job`, writes large reports to the same database and uses up its throughput. The database starts refusing the app's reads (HTTP 429) and the app returns HTTP 500. Nothing about the app itself is wrong or has changed.
+
+The agent is not told any of this. It gets an alert that says the web app is failing, and has to work back to the job.
+
+```powershell
+az container start --subscription <SUBSCRIPTION_ID> -g rg-ir-demo -n reporting-job   # break it
+az container stop  --subscription <SUBSCRIPTION_ID> -g rg-ir-demo -n reporting-job   # reset by hand
+```
+
+The alert needs requests to count, so send the site steady traffic (about one request a second).
+
 ## What's in this folder
 
 | Path | What it is |
 | --- | --- |
 | `slides/` | The session deck |
-| `infra/main.bicep` | Everything the demo runs on: Log Analytics, Application Insights, web app with staging slot, Azure OpenAI, Logic Apps Standard with a managed identity and least-privilege roles, alert rule, action group, audit table |
-| `app/` | The demo web app. It fails with HTTP 500 when its `APP_CONFIG` setting is invalid |
+| `infra/main.bicep` | Everything the demo runs on: Log Analytics, Application Insights, web app, Cosmos DB database, Azure OpenAI, Logic Apps Standard with a managed identity and least-privilege roles, alert rule, action group, audit table |
+| `app/` | The demo web app. It returns HTTP 500 when the database refuses its reads |
+| `job/`, `infra/job.bicep` | The reporting job that overloads the database. Deployed stopped |
 | `kql/` | The anomaly query, the alert rule query, the agent tool queries, the verify query and the audit queries |
 | `deploy.ps1` | One-command deploy of everything below |
-| `agent/workflow.json` | The incident workflow (Logic Apps Standard autonomous agent workflow): trigger, Agent with three read-only tools, gate, remediation, verify, close, Teams, audit |
+| `agent/workflow.json` | The incident workflow (Logic Apps Standard autonomous agent workflow): trigger, Agent with read-only tools, gate, remediation, verify, close, Teams, audit |
 | `agent/workflow-placeholder.json` | Same workflow with a fixed verdict in place of the Agent, for testing or building the agent live |
 | `agent/gen_workflow.py` | Generates both workflow files |
 | `logicapp/` | `host.json` and `connections.json` (Azure OpenAI over managed identity) for the Logic App |
@@ -39,7 +53,7 @@ Only step 3 uses AI. The agent has read-only tools; every change runs through de
 
 Prerequisites: an Azure subscription, PowerShell 7+, Azure CLI with Bicep (`az bicep install`), and quota for the model in `main.bicep` (default `gpt-5-mini`, GlobalStandard) in your region.
 
-One command deploys the infrastructure, the web app to both slots, the incident workflow with its agent, and wires the alert to the workflow:
+One command deploys the infrastructure, the web app, the stopped reporting job, the incident workflow with its agent, and wires the alert to the workflow:
 
 ```powershell
 az login
@@ -52,22 +66,23 @@ Every `az` call in the script is pinned to `-SubscriptionId`, so it never lands 
 <details><summary>What the script does, if you want to run it by hand</summary>
 
 1. `az group create` and `az deployment group create -f infra/main.bicep` with `logicAppTriggerUrl` empty.
-2. `az webapp deploy` of `app/` to production and to the `staging` slot (staging holds the known-good config).
+2. `az webapp deploy` of `app/`.
 3. Zips `logicapp/host.json`, `logicapp/connections.json` and `agent/workflow.json` (as `ir-agent/workflow.json`) and runs `az logicapp deployment source config-zip`.
-4. Reads the trigger URL with `az rest --method post` on `.../hostruntime/runtime/webhooks/workflow/api/management/workflows/ir-agent/triggers/When_an_alert_fires/listCallbackUrl?api-version=2018-11-01`.
-5. Redeploys `main.bicep` with that URL so the action group calls the workflow.
+4. Deploys `infra/job.bicep`, then stops the container (creating it also starts it).
+5. Reads the trigger URL with `az rest --method post` on `.../hostruntime/runtime/webhooks/workflow/api/management/workflows/ir-agent/triggers/When_an_alert_fires/listCallbackUrl?api-version=2018-11-01`.
+6. Redeploys `main.bicep` with that URL so the action group calls the workflow.
 
 </details>
 
 The workflow is generated by `agent/gen_workflow.py` from the KQL files, the system prompt and the verdict schema. Edit those, then run `python agent/gen_workflow.py` (and `--placeholder`) to regenerate.
 
-**Give the alert time to learn.** Dynamic thresholds learn from history. Send steady traffic to the app for several days before you rely on the alert. If you want results today, deploy with `useDynamicThreshold=false`.
+**Give the alert time to learn.** Dynamic thresholds learn from history. Send steady traffic to the app for several days before you rely on the alert. If you want results today, deploy with `-StaticThreshold`: it alerts on more than 10 failed requests in 5 minutes and checks every minute.
 
 ## Guardrails before production
 
-1. **Allow-list.** The agent can only pick from named actions; it never makes free-form changes.
+1. **Allow-list.** The workflow can only stop containers named in `IR_STOPPABLE_CONTAINERS`; the agent never makes changes itself.
 2. **Confidence gate.** Weak or conflicting evidence goes to a human.
-3. **Least privilege.** The managed identity is scoped to one web app for changes, plus read access for logs and changes.
+3. **Least privilege.** The managed identity can control one container (`reporting-job`), close alerts in the resource group, and read.
 4. **Rate limit.** `IR_MAX_ACTIONS_PER_HOUR` stops a runaway loop.
 5. **Kill switch.** Set `IR_KILL_SWITCH=true` on the Logic App to stop every action.
 6. **Audit trail.** Every alert, verdict, action and outcome lands in `IncidentAudit_CL`.

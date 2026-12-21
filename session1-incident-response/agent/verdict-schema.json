@@ -4,7 +4,8 @@
     "rootCause": { "type": "string" },
     "evidence": { "type": "array", "items": { "type": "string" } },
     "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
-    "action": { "type": "string", "enum": ["restart", "swapSlot", "restoreSetting", "escalate"] }
+    "action": { "type": "string", "enum": ["stopContainer", "escalate"] },
+    "target": { "type": "string" }
   },
-  "required": ["rootCause", "evidence", "confidence", "action"]
+  "required": ["rootCause", "evidence", "confidence", "action", "target"]
 }
