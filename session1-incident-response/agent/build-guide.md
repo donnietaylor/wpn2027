@@ -1,6 +1,6 @@
 # Build the incident workflow
 
-`deploy.ps1` deploys `workflow.json` as the workflow `ir-agent`, with the Agent already in it. This guide explains what is inside, how to build the agent by hand (as on stage), and how to test.
+`deploy.ps1` deploys `workflow.json` as the workflow `ir-agent`, with the Agent already in it. This guide explains what is inside, how to rebuild a tool or the whole agent by hand, and how to test.
 
 ## What the workflow does
 
@@ -16,18 +16,24 @@
 
 The workflow kind is `Agentic` (the **Autonomous agents** type in the portal). It is stateful, so run history is kept.
 
-## Build the agent by hand (on stage)
+## Rebuild one tool (on stage)
 
-Deploy with `-IncludeLiveWorkflow` to get `ir-agent-live`, which has the same steps with a Compose placeholder named `Investigate` that returns a fixed low-confidence verdict.
+Deploy with `-IncludeLiveWorkflow` to get `ir-agent-live`, a second finished copy of `ir-agent` with all five tools. The alert does not call it, so you can take it apart safely.
 
-1. Open `ir-agent-live` in the designer. Delete the `Investigate` Compose.
+1. Open `ir-agent-live` in the designer and walk through the five tools.
+2. To rebuild one, delete `get_log_summary` (one action, one query) and add it back from `tools.md`. Or do not save, and the finished copy stays as it was.
+3. To restore the copy after saving changes, run `deploy.ps1` again with `-IncludeLiveWorkflow`.
+
+## Build the whole agent by hand
+
+Deploy with `-Placeholder` to a test resource group. `ir-agent` then has a Compose placeholder named `Investigate` that returns a fixed low-confidence verdict.
+
+1. Open `ir-agent` in the designer. Delete the `Investigate` Compose.
 2. Add an **Agent** action after `Only_fired_alerts` and rename it `Investigate`, so `Parse_verdict` keeps working unchanged.
 3. Connection: pick the existing `agent` connection (Azure OpenAI, managed identity). Model: the deployed `gpt-5-mini`.
 4. **Instructions for agent**: paste the prompt from `system-prompt.md`. **User instructions**: `An alert fired. Investigate it and reply with the JSON verdict only.` followed by the trigger body token.
 5. Add the tools from `tools.md`. Only `get_container_state` takes an agent parameter.
 6. Set `Parse_verdict` to run after `Investigate`. Save.
-
-If time runs short on stage, switch to `ir-agent` (the finished copy) and walk through its run history.
 
 ## Test without waiting for a real alert
 

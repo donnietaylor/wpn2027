@@ -23,7 +23,7 @@ param(
   [string] $TeamsWebhookUrl = '',
   [string] $WorkflowName = 'ir-agent',
   [switch] $Placeholder,          # deploy the workflow with the Compose placeholder instead of the Agent
-  [switch] $IncludeLiveWorkflow,  # also deploy an 'ir-agent-live' copy with the placeholder, for building the agent on stage
+  [switch] $IncludeLiveWorkflow,  # also deploy 'ir-agent-live', a second finished copy to walk through or rebuild on stage
   [switch] $StaticThreshold,      # static alert threshold instead of dynamic (dynamic needs days of history)
   [switch] $SkipApp               # skip the web app code deploy
 )
@@ -95,7 +95,7 @@ $wfFile = if ($Placeholder) { 'agent/workflow-placeholder.json' } else { 'agent/
 Copy-Item (Join-Path $root $wfFile) (Join-Path $pkg "$WorkflowName/workflow.json")
 if ($IncludeLiveWorkflow) {
   New-Item -ItemType Directory -Path (Join-Path $pkg 'ir-agent-live') | Out-Null
-  Copy-Item (Join-Path $root 'agent/workflow-placeholder.json') (Join-Path $pkg 'ir-agent-live/workflow.json')
+  Copy-Item (Join-Path $root 'agent/workflow.json') (Join-Path $pkg 'ir-agent-live/workflow.json')
 }
 $laZip = Join-Path $work 'logicapp.zip'
 Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $laZip

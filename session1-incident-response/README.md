@@ -44,7 +44,7 @@ The alert needs requests to count, so send the site steady traffic (about one re
 | `kql/` | The anomaly query, the alert rule query, the agent tool queries, the verify query and the audit queries |
 | `deploy.ps1` | One-command deploy of everything below |
 | `agent/workflow.json` | The incident workflow (Logic Apps Standard autonomous agent workflow): trigger, Agent with read-only tools, gate, remediation, verify, close, Teams, audit |
-| `agent/workflow-placeholder.json` | Same workflow with a fixed verdict in place of the Agent, for testing or building the agent live |
+| `agent/workflow-placeholder.json` | Same workflow with a fixed verdict in place of the Agent, for testing without AI or building the agent by hand from nothing |
 | `agent/gen_workflow.py` | Generates both workflow files |
 | `logicapp/` | `host.json` and `connections.json` (Azure OpenAI over managed identity) for the Logic App |
 | `agent/` (other files) | System prompt, tool definitions, verdict schema, and the step-by-step build guide |
@@ -61,7 +61,7 @@ az login
 ./deploy.ps1 -SubscriptionId <SUBSCRIPTION_ID> -Location southcentralus -StaticThreshold
 ```
 
-Every `az` call in the script is pinned to `-SubscriptionId`, so it never lands in whichever subscription your CLI happens to default to. Useful switches: `-Placeholder` deploys the workflow without AI (fixed low-confidence verdict), `-IncludeLiveWorkflow` adds an empty `ir-agent-live` copy for building the agent by hand, `-TeamsWebhookUrl` turns on Teams cards.
+Every `az` call in the script is pinned to `-SubscriptionId`, so it never lands in whichever subscription your CLI happens to default to. Useful switches: `-Placeholder` deploys the workflow without AI (fixed low-confidence verdict), `-IncludeLiveWorkflow` adds `ir-agent-live`, a second finished copy you can take apart and rebuild without touching the one the alert calls, `-TeamsWebhookUrl` turns on Teams cards.
 
 <details><summary>What the script does, if you want to run it by hand</summary>
 
