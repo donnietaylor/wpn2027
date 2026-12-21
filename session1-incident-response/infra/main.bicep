@@ -3,13 +3,14 @@
 // Azure OpenAI, Logic Apps Standard (managed identity), a log search alert rule,
 // an action group, and an audit table with a data collection rule.
 //
-// Deploy:
-//   az group create -n rg-ir-demo -l eastus2
-//   az deployment group create -g rg-ir-demo -f main.bicep -p main.bicepparam
+// Deploy everything (infra, app, workflow, action group wiring) with ../deploy.ps1.
+// By hand:
+//   az group create -n rg-ir-demo -l eastus2 --subscription <SUBSCRIPTION_ID>
+//   az deployment group create -g rg-ir-demo --subscription <SUBSCRIPTION_ID> -f main.bicep -p main.bicepparam
 //
-// Two-phase: the action group needs the Logic App trigger URL, which exists only after
-// the workflow is built. Deploy once with logicAppTriggerUrl empty, build the workflow,
-// then redeploy with the trigger URL.
+// Two-phase: the action group needs the workflow's trigger URL, which exists only after
+// the workflow is deployed. Deploy once with logicAppTriggerUrl empty, deploy the workflow,
+// then redeploy with the trigger URL. deploy.ps1 does both passes.
 
 targetScope = 'resourceGroup'
 
@@ -24,8 +25,8 @@ param location string = resourceGroup().location
 param openAiLocation string = location
 
 @description('Model deployed for the agent. Check regional availability before the event.')
-param modelName string = 'gpt-4o-mini'
-param modelVersion string = '2024-07-18'
+param modelName string = 'gpt-5-mini'
+param modelVersion string = '2025-08-07'
 param modelCapacity int = 50
 
 @description('Use a dynamic threshold (true) or a static threshold (false) on the alert rule.')
@@ -284,6 +285,7 @@ resource logicApp 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'IR_WORKSPACE_ID', value: workspace.properties.customerId }
         { name: 'IR_OPENAI_ENDPOINT', value: openAi.properties.endpoint }
         { name: 'IR_OPENAI_DEPLOYMENT', value: modelDeployment.name }
+        { name: 'IR_OPENAI_RESOURCE_ID', value: openAi.id } // read by logicapp/connections.json
         { name: 'IR_DCR_ENDPOINT', value: auditDcr.properties.endpoints.logsIngestion }
         { name: 'IR_DCR_IMMUTABLE_ID', value: auditDcr.properties.immutableId }
         { name: 'IR_ALLOWED_ACTIONS', value: 'restart,swapSlot,restoreSetting' }
@@ -429,3 +431,4 @@ output workspaceId string = workspace.properties.customerId
 output workspaceResourceId string = workspace.id
 output alertRuleName string = alertRule.name
 output openAiEndpoint string = openAi.properties.endpoint
+output actionGroupName string = actionGroup.name

@@ -2,7 +2,7 @@
 
 The agent gets three **read-only** tools. It cannot change anything. Remediation actions run after the agent, inside the **Gate** condition in `workflow.json`, and only for allow-listed actions.
 
-Each tool is one or two HTTP actions using the Logic App's managed identity. In the designer, open the Agent action, select **Add tool**, give it the name and description below, and add the HTTP action(s). App settings like `IR_WORKSPACE_ID` are created by `infra/main.bicep`.
+Each tool is a few HTTP actions using the Logic App's managed identity. `workflow.json` already contains them. To build them by hand, open the Agent action in the designer, select **Add tool**, give it the name and description below, and add the actions. None of the tools takes agent parameters. Tools that read settings or logs end with a Compose that keeps only what the model needs. App settings like `IR_WORKSPACE_ID` are created by `infra/main.bicep`.
 
 ## query_failed_requests
 
@@ -17,14 +17,17 @@ Each tool is one or two HTTP actions using the Logic App's managed identity. In 
 
 ## list_recent_changes
 
-**Description:** Lists Azure resource changes to the web app in the last 2 hours from Azure Resource Graph.
+**Description:** Lists changes to the web app in the last 2 hours: Azure Activity Log operations (who changed what, for example app settings writes, restarts, slot swaps) and Azure Resource Graph property changes.
 
-| HTTP setting | Value |
-| --- | --- |
-| Method | `POST` |
-| URI | `https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01` |
-| Body | `{"query": "<contents of kql/04-agent-recent-changes-tool.kql with <webAppId> replaced by @{appsetting('IR_TARGET_WEBAPP_ID')}>"}` (without `subscriptions`, it queries every subscription the identity can read) |
-| Authentication | Managed identity, audience `https://management.azure.com` |
+The Activity Log is the strong signal for the demo break: `az webapp config appsettings set` shows up as `Microsoft.Web/sites/config/write` with the caller. Resource Graph change history does not always include app settings.
+
+1. `GET https://management.azure.com/subscriptions/<sub>/providers/Microsoft.Insights/eventtypes/management/values` with `api-version=2015-04-01`, `$filter=eventTimestamp ge '<2 hours ago>' and eventTimestamp le '<now>' and resourceGroupName eq '<rg>'` and `$select=eventTimestamp,operationName,caller,status,resourceId`. Subscription and resource group come from `IR_TARGET_WEBAPP_ID`.
+2. Filter array: keep entries whose `resourceId` starts with the web app ID.
+3. Select: time, operation, status, caller, resourceId.
+4. `POST https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01` with `{"subscriptions": ["<sub>"], "query": "<kql/04-agent-recent-changes-tool.kql with <webAppId> replaced by @{appsetting('IR_TARGET_WEBAPP_ID')}>"}`.
+5. Compose: `{"activityLog": <step 3>, "resourceChanges": <step 4 data>}`.
+
+All HTTP actions use managed identity with audience `https://management.azure.com` (Reader on the resource group).
 
 ## compare_app_config
 

@@ -1,0 +1,14 @@
+{
+  "agentConnections": {
+    "agent": {
+      "displayName": "Azure OpenAI (managed identity)",
+      "authentication": {
+        "type": "ManagedServiceIdentity"
+      },
+      "endpoint": "@appsetting('IR_OPENAI_ENDPOINT')",
+      "resourceId": "@appsetting('IR_OPENAI_RESOURCE_ID')",
+      "type": "model"
+    }
+  },
+  "managedApiConnections": {}
+}

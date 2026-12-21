@@ -79,15 +79,212 @@
         "runAfter": {}
       },
       "Investigate": {
-        "type": "Compose",
-        "description": "PLACEHOLDER for the Agent action. Replace with the Agent (see agent/build-guide.md). Returns a fixed verdict so the workflow runs end to end without AI.",
+        "type": "Agent",
+        "description": "Reads the alert, calls three read-only tools, and returns a JSON verdict. It cannot change anything; remediation happens later behind the Gate.",
         "inputs": {
-          "rootCause": "Placeholder verdict: APP_CONFIG on the production slot differs from the staging slot",
-          "evidence": [
-            "Placeholder: replace this Compose with the Agent action"
-          ],
-          "confidence": "low",
-          "action": "escalate"
+          "parameters": {
+            "deploymentId": "gpt-5-mini",
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are an incident responder for one Azure web app. An Azure Monitor alert has fired for it.\nUse only your tools. Never guess at changes you did not see in tool output.\n\nSteps:\n1. Read the alert you were given (rule name, severity, fired time).\n2. Call query_failed_requests to see what is failing and the sample errors.\n3. Call list_recent_changes to see Activity Log operations and resource changes in the last 2 hours.\n4. Call compare_app_config to compare APP_CONFIG on the production slot with the staging slot.\n\nPick the single most likely root cause, then pick one action:\n- restoreSetting: APP_CONFIG on production differs from staging and the errors point to configuration.\n- swapSlot: a slot swap or deployment happened just before the failures started.\n- restart: the errors point to a hung or unhealthy process and nothing changed.\n- escalate: anything else, or when the evidence is weak or conflicting.\n\nConfidence is high only when a change and the errors clearly line up in time and in kind.\n\nReply with JSON only, no other text:\n{\"rootCause\": \"<one sentence>\", \"evidence\": [\"<fact from a tool>\", \"...\"], \"confidence\": \"low|medium|high\", \"action\": \"restart|swapSlot|restoreSetting|escalate\"}"
+              },
+              {
+                "role": "user",
+                "content": "An alert fired. Investigate it and reply with the JSON verdict only.\n\nAlert (Azure Monitor common alert schema):\n@{string(triggerBody()?['data'])}"
+              }
+            ],
+            "agentModelType": "AzureOpenAI",
+            "agentModelSettings": {
+              "deploymentModelProperties": {
+                "name": "gpt-5-mini",
+                "format": "OpenAI",
+                "version": "2025-08-07"
+              },
+              "agentHistoryReductionSettings": {
+                "agentHistoryReductionType": "maximumTokenCountReduction",
+                "maximumTokenCount": 128000
+              }
+            }
+          },
+          "modelConfigurations": {
+            "model1": {
+              "referenceName": "agent"
+            }
+          }
+        },
+        "tools": {
+          "query_failed_requests": {
+            "description": "Returns failed requests to the web app from the last 30 minutes, grouped by result code and operation, with sample error messages. Takes no input.",
+            "agentParameterSchema": {
+              "type": "object",
+              "properties": {}
+            },
+            "actions": {
+              "Query_failed_requests": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
+                  "headers": {
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "query": "AppRequests\n| where TimeGenerated > ago(30m)\n| where Success == false\n| summarize Failures = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)\n    by ResultCode, Name, AppRoleName\n| join kind=leftouter (\n    AppTraces\n    | where TimeGenerated > ago(30m)\n    | where SeverityLevel >= 3 or Message has \"failed\"\n    | summarize SampleErrors = make_set(Message, 5) by AppRoleName\n  ) on AppRoleName\n| project FirstSeen, LastSeen, Failures, ResultCode, Name, SampleErrors\n| order by Failures desc"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://api.loganalytics.io"
+                  }
+                }
+              }
+            }
+          },
+          "list_recent_changes": {
+            "description": "Lists changes to the web app in the last 2 hours: Azure Activity Log operations (who changed what, for example app settings writes, restarts, slot swaps) and Azure Resource Graph property changes. Takes no input.",
+            "agentParameterSchema": {
+              "type": "object",
+              "properties": {}
+            },
+            "actions": {
+              "Get_activity_log": {
+                "type": "Http",
+                "inputs": {
+                  "method": "GET",
+                  "uri": "https://management.azure.com/subscriptions/@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}/providers/Microsoft.Insights/eventtypes/management/values",
+                  "queries": {
+                    "api-version": "2015-04-01",
+                    "$filter": "eventTimestamp ge '@{addHours(utcNow(), -2)}' and eventTimestamp le '@{utcNow()}' and resourceGroupName eq '@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[4]}'",
+                    "$select": "eventTimestamp,operationName,caller,status,resourceId"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                }
+              },
+              "Only_this_web_app": {
+                "type": "Query",
+                "inputs": {
+                  "from": "@body('Get_activity_log')?['value']",
+                  "where": "@startsWith(toLower(item()?['resourceId']), toLower(appsetting('IR_TARGET_WEBAPP_ID')))"
+                },
+                "runAfter": {
+                  "Get_activity_log": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Get_resource_changes": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01",
+                  "headers": {
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "subscriptions": [
+                      "@{split(appsetting('IR_TARGET_WEBAPP_ID'), '/')[2]}"
+                    ],
+                    "query": "resourcechanges\n| extend changeTime = todatetime(properties.changeAttributes.timestamp),\n         targetResourceId = tostring(properties.targetResourceId),\n         changeType = tostring(properties.changeType),\n         changedBy = tostring(properties.changeAttributes.changedBy),\n         changes = properties.changes\n| where changeTime > ago(2h)\n| where targetResourceId startswith '@{appsetting('IR_TARGET_WEBAPP_ID')}'\n| project changeTime, targetResourceId, changeType, changedBy, changes\n| order by changeTime desc\n| take 20"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                },
+                "runAfter": {
+                  "Only_this_web_app": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Slim_activity_log": {
+                "type": "Select",
+                "inputs": {
+                  "from": "@body('Only_this_web_app')",
+                  "select": {
+                    "time": "@item()?['eventTimestamp']",
+                    "operation": "@item()?['operationName']?['value']",
+                    "status": "@item()?['status']?['value']",
+                    "caller": "@item()?['caller']",
+                    "resourceId": "@item()?['resourceId']"
+                  }
+                },
+                "runAfter": {
+                  "Get_resource_changes": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Changes_result": {
+                "type": "Compose",
+                "inputs": {
+                  "activityLog": "@body('Slim_activity_log')",
+                  "resourceChanges": "@body('Get_resource_changes')?['data']"
+                },
+                "runAfter": {
+                  "Slim_activity_log": [
+                    "Succeeded"
+                  ]
+                }
+              }
+            }
+          },
+          "compare_app_config": {
+            "description": "Returns only the APP_CONFIG app setting from the production slot and from the staging slot (the known-good copy) so they can be compared. Takes no input.",
+            "agentParameterSchema": {
+              "type": "object",
+              "properties": {}
+            },
+            "actions": {
+              "List_production_settings": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/config/appsettings/list?api-version=2023-12-01",
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                }
+              },
+              "List_staging_settings": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://management.azure.com@{appsetting('IR_TARGET_WEBAPP_ID')}/slots/staging/config/appsettings/list?api-version=2023-12-01",
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://management.azure.com"
+                  }
+                },
+                "runAfter": {
+                  "List_production_settings": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Config_result": {
+                "type": "Compose",
+                "description": "Only APP_CONFIG reaches the model; other settings and secrets never do.",
+                "inputs": {
+                  "production": "@{body('List_production_settings')?['properties']?['APP_CONFIG']}",
+                  "staging": "@{body('List_staging_settings')?['properties']?['APP_CONFIG']}"
+                },
+                "runAfter": {
+                  "List_staging_settings": [
+                    "Succeeded"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "limit": {
+          "count": 10,
+          "timeout": "PT10M"
         },
         "runAfter": {
           "Only_fired_alerts": [
@@ -97,9 +294,9 @@
       },
       "Parse_verdict": {
         "type": "ParseJson",
-        "description": "After adding the Agent, set content to the agent's final response (a JSON string): @json(<agent final message token>).",
+        "description": "The agent's final message is the verdict as JSON text. Code fences are stripped in case the model adds them.",
         "inputs": {
-          "content": "@outputs('Investigate')",
+          "content": "@json(trim(replace(replace(string(outputs('Investigate')?['lastAssistantMessage']), '```json', ''), '```', '')))",
           "schema": {
             "type": "object",
             "properties": {
@@ -141,6 +338,114 @@
         "runAfter": {
           "Investigate": [
             "Succeeded"
+          ]
+        }
+      },
+      "Agent_did_not_answer": {
+        "type": "Scope",
+        "description": "Runs only when the agent or the verdict parse fails. Nothing is changed; a human is paged.",
+        "actions": {
+          "Post_agent_failure": {
+            "type": "If",
+            "expression": {
+              "and": [
+                {
+                  "not": {
+                    "equals": [
+                      "@appsetting('IR_TEAMS_WEBHOOK_URL')",
+                      ""
+                    ]
+                  }
+                }
+              ]
+            },
+            "actions": {
+              "Post_agent_failure_card": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "@{appsetting('IR_TEAMS_WEBHOOK_URL')}",
+                  "headers": {
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "type": "message",
+                    "attachments": [
+                      {
+                        "contentType": "application/vnd.microsoft.card.adaptive",
+                        "content": {
+                          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                          "type": "AdaptiveCard",
+                          "version": "1.4",
+                          "body": [
+                            {
+                              "type": "TextBlock",
+                              "text": "Agent could not decide: a human is needed",
+                              "weight": "Bolder",
+                              "size": "Medium",
+                              "color": "Attention",
+                              "wrap": true
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "Alert: @{triggerBody()?['data']?['essentials']?['alertRule']} fired at @{triggerBody()?['data']?['essentials']?['firedDateTime']}",
+                              "wrap": true
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "The AI step failed or returned an invalid verdict. No action was taken. Check the workflow run history.",
+                              "wrap": true
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            "else": {
+              "actions": {}
+            },
+            "runAfter": {}
+          },
+          "Audit_agent_failure": {
+            "type": "Http",
+            "inputs": {
+              "method": "POST",
+              "uri": "@{appsetting('IR_DCR_ENDPOINT')}/dataCollectionRules/@{appsetting('IR_DCR_IMMUTABLE_ID')}/streams/Custom-IncidentAudit?api-version=2023-01-01",
+              "headers": {
+                "Content-Type": "application/json"
+              },
+              "body": [
+                {
+                  "TimeGenerated": "@{utcNow()}",
+                  "AlertId": "@{triggerBody()?['data']?['essentials']?['alertId']}",
+                  "AlertRule": "@{triggerBody()?['data']?['essentials']?['alertRule']}",
+                  "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
+                  "RootCause": "",
+                  "Confidence": "",
+                  "Action": "escalate",
+                  "Outcome": "agent-failed"
+                }
+              ],
+              "authentication": {
+                "type": "ManagedServiceIdentity",
+                "audience": "https://monitor.azure.com"
+              }
+            },
+            "runAfter": {
+              "Post_agent_failure": [
+                "Succeeded"
+              ]
+            }
+          }
+        },
+        "runAfter": {
+          "Parse_verdict": [
+            "Failed",
+            "Skipped",
+            "TimedOut"
           ]
         }
       },
@@ -376,7 +681,7 @@
                   ]
                 },
                 "actions": {
-                  "Post_card": {
+                  "Post_fixed_card": {
                     "type": "Http",
                     "inputs": {
                       "method": "POST",
@@ -414,7 +719,7 @@
                                 },
                                 {
                                   "type": "TextBlock",
-                                  "text": "Action: @{body('Parse_verdict')?['action']}. Failure rate is back to normal and the alert is closed.",
+                                  "text": "Action: @{body('Parse_verdict')?['action']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
                                   "wrap": true
                                 }
                               ]
@@ -430,7 +735,8 @@
                 },
                 "runAfter": {
                   "Close_alert": [
-                    "Succeeded"
+                    "Succeeded",
+                    "Failed"
                   ]
                 }
               },
@@ -484,7 +790,7 @@
                     ]
                   },
                   "actions": {
-                    "Post_card": {
+                    "Post_fix_failed_card": {
                       "type": "Http",
                       "inputs": {
                         "method": "POST",
@@ -596,7 +902,7 @@
                 ]
               },
               "actions": {
-                "Post_card": {
+                "Post_escalation_card": {
                   "type": "Http",
                   "inputs": {
                     "method": "POST",
@@ -698,5 +1004,5 @@
     },
     "outputs": {}
   },
-  "kind": "Stateful"
+  "kind": "Agentic"
 }
