@@ -12,7 +12,7 @@
 | Parse | `Parse_verdict` | `json()` of the agent's **Last Assistant Message**, `outputs('Investigate')?['lastAssistantMessage']`, checked against `verdict-schema.json` |
 | Safety net | `Agent_did_not_answer` | If the agent fails, times out, or returns an invalid verdict: Teams card and audit row, nothing changed |
 | Gate | `Gate` | High confidence, allow-listed action, kill switch off, under the hourly cap |
-| Act, verify, record | `Remediate`, `Verify_failure_rate`, `Healthy` | Restart, swap slot or restore `APP_CONFIG`; check the failure rate two minutes later; close the alert, post to Teams, write the audit row |
+| Act, verify, record | `Remediate`, `Wait_until_healthy`, `Healthy` | Restart, swap slot or restore `APP_CONFIG`; check the failure rate every 30 seconds until it is back to normal (8 minutes at most); close the alert, post to Teams, write the audit row |
 
 The workflow kind is `Agentic` (the **Autonomous agents** type in the portal). It is stateful, so run history is kept.
 

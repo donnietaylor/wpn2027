@@ -457,16 +457,20 @@ wf = {
                         },
                         "default": {"actions": {}},
                     },
-                    "Wait_two_minutes": {
-                        "type": "Wait",
-                        "inputs": {"interval": {"count": 2, "unit": "Minute"}},
+                    "Wait_until_healthy": {
+                        "type": "Until",
+                        "description": "Checks every 30 seconds, for up to 8 minutes. An app setting change restarts the app, which takes a minute or more, and the 90-second window has to clear the failures from before the fix.",
+                        "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
+                        "limit": {"count": 16, "timeout": "PT8M"},
+                        "actions": {
+                            "Wait_30_seconds": {
+                                "type": "Wait",
+                                "inputs": {"interval": {"count": 30, "unit": "Second"}},
+                            },
+                            "Verify_failure_rate": la_query(read_kql("05-verify-failure-rate.kql"), {"Wait_30_seconds": SUCCEEDED}),
+                        },
                         "runAfter": {"Remediate": SUCCEEDED},
                     },
-                    "Verify_failure_rate": la_query(
-                        "AppRequests | where TimeGenerated > ago(3m) | summarize Total = count(), Failed = countif(Success == false) "
-                        "| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total) | extend Healthy = Total > 0 and FailureRate < 0.05",
-                        {"Wait_two_minutes": SUCCEEDED},
-                    ),
                     "Healthy": {
                         "type": "If",
                         "expression": {"and": [{"equals": ["@body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3]", True]}]},
@@ -491,12 +495,12 @@ wf = {
                                 "Post_fix_failed": teams("Post_fix_failed_card", "Fix did not hold: a human is needed", "Attention", [
                                     f"Alert: @{{{ESS}?['alertRule']}}",
                                     f"Root cause guess: @{{{V}?['rootCause']}} (confidence: @{{{V}?['confidence']}})",
-                                    f"Action taken: @{{{V}?['action']}}. Failures continue after two minutes.",
+                                    f"Action taken: @{{{V}?['action']}}. The app is still not healthy.",
                                 ], {}),
                                 "Audit_fix_failed": audit("fix-failed", {"Post_fix_failed": SUCCEEDED}),
                             }
                         },
-                        "runAfter": {"Verify_failure_rate": SUCCEEDED},
+                        "runAfter": {"Wait_until_healthy": ["Succeeded", "Failed", "TimedOut"]},
                     },
                 },
                 "else": {

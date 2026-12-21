@@ -1,6 +1,6 @@
-// Verify step: is the app healthy again? Run two minutes after the remediation action.
+// Verify step: is the app healthy again? Runs every 30 seconds after the remediation action until Healthy is true (8 minutes at most).
 AppRequests
-| where TimeGenerated > ago(3m)
+| where TimeGenerated > ago(90s)
 | summarize Total = count(), Failed = countif(Success == false)
 | extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)
 | extend Healthy = Total > 0 and FailureRate < 0.05

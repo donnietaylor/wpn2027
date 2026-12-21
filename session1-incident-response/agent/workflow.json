@@ -606,38 +606,49 @@
               "actions": {}
             }
           },
-          "Wait_two_minutes": {
-            "type": "Wait",
-            "inputs": {
-              "interval": {
-                "count": 2,
-                "unit": "Minute"
+          "Wait_until_healthy": {
+            "type": "Until",
+            "description": "Checks every 30 seconds, for up to 8 minutes. An app setting change restarts the app, which takes a minute or more, and the 90-second window has to clear the failures from before the fix.",
+            "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
+            "limit": {
+              "count": 16,
+              "timeout": "PT8M"
+            },
+            "actions": {
+              "Wait_30_seconds": {
+                "type": "Wait",
+                "inputs": {
+                  "interval": {
+                    "count": 30,
+                    "unit": "Second"
+                  }
+                }
+              },
+              "Verify_failure_rate": {
+                "type": "Http",
+                "inputs": {
+                  "method": "POST",
+                  "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
+                  "headers": {
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "query": "AppRequests\n| where TimeGenerated > ago(90s)\n| summarize Total = count(), Failed = countif(Success == false)\n| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)\n| extend Healthy = Total > 0 and FailureRate < 0.05"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://api.loganalytics.io"
+                  }
+                },
+                "runAfter": {
+                  "Wait_30_seconds": [
+                    "Succeeded"
+                  ]
+                }
               }
             },
             "runAfter": {
               "Remediate": [
-                "Succeeded"
-              ]
-            }
-          },
-          "Verify_failure_rate": {
-            "type": "Http",
-            "inputs": {
-              "method": "POST",
-              "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
-              "headers": {
-                "Content-Type": "application/json"
-              },
-              "body": {
-                "query": "AppRequests | where TimeGenerated > ago(3m) | summarize Total = count(), Failed = countif(Success == false) | extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total) | extend Healthy = Total > 0 and FailureRate < 0.05"
-              },
-              "authentication": {
-                "type": "ManagedServiceIdentity",
-                "audience": "https://api.loganalytics.io"
-              }
-            },
-            "runAfter": {
-              "Wait_two_minutes": [
                 "Succeeded"
               ]
             }
@@ -828,7 +839,7 @@
                                   },
                                   {
                                     "type": "TextBlock",
-                                    "text": "Action taken: @{body('Parse_verdict')?['action']}. Failures continue after two minutes.",
+                                    "text": "Action taken: @{body('Parse_verdict')?['action']}. The app is still not healthy.",
                                     "wrap": true
                                   }
                                 ]
@@ -879,8 +890,10 @@
               }
             },
             "runAfter": {
-              "Verify_failure_rate": [
-                "Succeeded"
+              "Wait_until_healthy": [
+                "Succeeded",
+                "Failed",
+                "TimedOut"
               ]
             }
           }

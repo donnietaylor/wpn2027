@@ -36,6 +36,14 @@ New-Item -ItemType Directory -Path $work | Out-Null
 
 function Step($text) { Write-Host "`n==> $text" -ForegroundColor Cyan }
 
+function Wait-Healthy([string] $url) {
+  for ($i = 1; $i -le 30; $i++) {
+    try { if ((Invoke-WebRequest $url -SkipHttpErrorCheck -TimeoutSec 15).StatusCode -eq 200) { Write-Host "  healthy: $url"; return } } catch { }
+    Start-Sleep 10
+  }
+  throw "$url did not return HTTP 200. Check the app logs with: az webapp log tail"
+}
+
 function Deploy-Infra([string] $triggerUrl) {
   # Parameters go through a JSON file: the trigger URL contains characters that break on the command line.
   $params = @{
@@ -73,8 +81,12 @@ if (-not $SkipApp) {
   Step 'Web app code to production and staging slots'
   $appZip = Join-Path $work 'app.zip'
   Compress-Archive -Path (Join-Path $root 'app/server.js'), (Join-Path $root 'app/package.json') -DestinationPath $appZip
-  az webapp deploy @sub -g $ResourceGroup -n $webApp --src-path $appZip --type zip -o none
-  az webapp deploy @sub -g $ResourceGroup -n $webApp --slot staging --src-path $appZip --type zip -o none
+  # No CLI status tracking: on a new site it reports the crash from before the code existed
+  # ('node server.js' with no server.js) as a failed deploy. Check /health instead.
+  az webapp deploy @sub -g $ResourceGroup -n $webApp --src-path $appZip --type zip --track-status false -o none
+  az webapp deploy @sub -g $ResourceGroup -n $webApp --slot staging --src-path $appZip --type zip --track-status false -o none
+  Wait-Healthy "https://$webApp.azurewebsites.net/health"
+  Wait-Healthy "https://$webApp-staging.azurewebsites.net/health"
 }
 
 Step "Workflow '$WorkflowName' ($(if ($Placeholder) { 'placeholder AI step' } else { 'with the Agent' }))"
