@@ -12,7 +12,7 @@ flowchart LR
     B -->|action group<br/>common alert schema| C[3 Reason<br/>Logic Apps agent<br/>+ Azure OpenAI]
     C --> D{4 Gate<br/>high confidence?<br/>allow-listed?}
     D -->|yes| E[5 Act<br/>stop the container<br/>that caused it]
-    E --> F{6 Verify<br/>failure rate normal?}
+    E --> F{6 Verify<br/>HTTP 200 for 30 seconds?}
     F -->|yes| G[7 Record<br/>close alert, audit row,<br/>Teams summary]
     D -->|no| H[Human on Teams]
     F -->|no| H
@@ -39,9 +39,10 @@ The alert needs requests to count, so send the site steady traffic (about one re
 | --- | --- |
 | `slides/` | The session deck |
 | `infra/main.bicep` | Everything the demo runs on: Log Analytics, Application Insights, web app, Cosmos DB database, Azure OpenAI, Logic Apps Standard with a managed identity and least-privilege roles, alert rule, action group, audit table |
+| `infra/metric-alert.bicep` | A second alert rule: an Azure Monitor metric alert with a dynamic threshold on the web app's `Http5xx` metric. It has no action group, so it does not start the workflow |
 | `app/` | The demo web app. It returns HTTP 500 when the database refuses its reads |
 | `job/`, `infra/job.bicep` | The reporting job that overloads the database. Deployed stopped |
-| `kql/` | The anomaly query, the alert rule query, the agent tool queries, the verify query and the audit queries |
+| `kql/` | The anomaly query, the alert rule query, the agent tool queries and the audit queries |
 | `deploy.ps1` | One-command deploy of everything below |
 | `agent/workflow.json` | The incident workflow (Logic Apps Standard autonomous agent workflow): trigger, Agent with read-only tools, gate, remediation, verify, close, Teams, audit |
 | `agent/workflow-placeholder.json` | Same workflow with a fixed verdict in place of the Agent, for testing without AI or building the agent by hand from nothing |

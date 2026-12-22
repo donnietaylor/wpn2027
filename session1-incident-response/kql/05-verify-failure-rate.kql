@@ -1,7 +1,0 @@
-// Verify step: is the web app healthy again? Runs every 20 seconds after the fix until Healthy is true (8 minutes at most).
-AppRequests
-| where TimeGenerated > ago(60s)
-| where AppRoleName == '<webAppName>'
-| summarize Total = count(), Failed = countif(Success == false)
-| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)
-| extend Healthy = Total > 0 and FailureRate < 0.05

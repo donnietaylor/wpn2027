@@ -29,6 +29,7 @@ MSI_ARM = {"type": "ManagedServiceIdentity", "audience": "https://management.azu
 MSI_MON = {"type": "ManagedServiceIdentity", "audience": "https://monitor.azure.com"}
 MSI_STORAGE = {"type": "ManagedServiceIdentity", "audience": "https://storage.azure.com"}
 TABLE_HEADERS = {"x-ms-version": "2020-12-06", "Accept": "application/json;odata=nometadata"}
+SITE_HEALTHY = "@greaterOrEquals(variables('cleanChecks'), 7)"  # 7 checks, 5 seconds apart: 30 seconds clean
 WEBAPP = "@{appsetting('IR_TARGET_WEBAPP_ID')}"
 ESS = "triggerBody()?['data']?['essentials']"
 V = "body('Parse_verdict')"
@@ -464,6 +465,12 @@ wf = {
                 "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Outcome in ('fixed', 'fix-failed') | count",
                 {"The_fix": SUCCEEDED},
             ),
+            "Clean_checks": {
+                "type": "InitializeVariable",
+                "description": "Healthy checks in a row after the fix. Used by Wait_until_healthy.",
+                "inputs": {"variables": [{"name": "cleanChecks", "type": "integer", "value": 0}]},
+                "runAfter": {"Count_recent_actions": SUCCEEDED},
+            },
             "Gate": {
                 "type": "If",
                 "description": "Run the picked fix only if it is in the catalog, may run without a human, is connected, and its target matches the catalog row; plus high confidence, the kill switch off, and under the hourly cap. Every other pick goes to a human.",
@@ -505,21 +512,42 @@ wf = {
                     },
                     "Wait_until_healthy": {
                         "type": "Until",
-                        "description": "Checks every 20 seconds, for up to 8 minutes, until the last minute of requests is healthy.",
-                        "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
-                        "limit": {"count": 24, "timeout": "PT8M"},
+                        "description": "Requests the site every 5 seconds, for up to 8 minutes, until 7 checks in a row (30 seconds) return HTTP 200. Any other answer starts the count again.",
+                        "expression": SITE_HEALTHY,
+                        "limit": {"count": 120, "timeout": "PT8M"},
                         "actions": {
-                            "Wait_20_seconds": {
+                            "Wait_5_seconds": {
                                 "type": "Wait",
-                                "inputs": {"interval": {"count": 20, "unit": "Second"}},
+                                "inputs": {"interval": {"count": 5, "unit": "Second"}},
                             },
-                            "Verify_failure_rate": la_query(read_kql("05-verify-failure-rate.kql"), {"Wait_20_seconds": SUCCEEDED}),
+                            "Check_site": {
+                                "type": "Http",
+                                "description": "The home page reads from the database, so HTTP 200 means the site and its database both work. /health does not touch the database.",
+                                "inputs": {
+                                    "method": "GET",
+                                    "uri": "https://@{last(split(appsetting('IR_TARGET_WEBAPP_ID'), '/'))}.azurewebsites.net/",
+                                    "retryPolicy": {"type": "none"},
+                                },
+                                "limit": {"timeout": "PT15S"},
+                                "runAfter": {"Wait_5_seconds": SUCCEEDED},
+                            },
+                            "Site_returned_200": {
+                                "type": "If",
+                                "expression": {"and": [{"equals": ["@coalesce(outputs('Check_site')?['statusCode'], 0)", 200]}]},
+                                "actions": {
+                                    "Count_clean_check": {"type": "IncrementVariable", "inputs": {"name": "cleanChecks", "value": 1}},
+                                },
+                                "else": {"actions": {
+                                    "Start_count_again": {"type": "SetVariable", "inputs": {"name": "cleanChecks", "value": 0}},
+                                }},
+                                "runAfter": {"Check_site": ["Succeeded", "Failed", "TimedOut"]},
+                            },
                         },
                         "runAfter": {"Remediate": SUCCEEDED},
                     },
                     "Healthy": {
                         "type": "If",
-                        "expression": {"and": [{"equals": ["@body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3]", True]}]},
+                        "expression": {"and": [{"equals": [SITE_HEALTHY, True]}]},
                         "actions": {
                             "Close_alert": {
                                 "type": "Http",
@@ -533,7 +561,7 @@ wf = {
                             "Post_fixed": teams("Post_fixed_card", "Fixed automatically", "Good", [
                                 f"Alert: @{{{ESS}?['alertRule']}}",
                                 f"Root cause: @{{{V}?['rootCause']}}",
-                                f"Fix: @{{{FIX_ID}}}, @{{{FIX}?['Fix']}} (@{{{V}?['target']}}). Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                f"Fix: @{{{FIX_ID}}}, @{{{FIX}?['Fix']}} (@{{{V}?['target']}}). The site has returned HTTP 200 for 30 seconds and the alert is closed (if it was a real alert).",
                             ], {"Close_alert": ["Succeeded", "Failed"]}),  # a replayed test alert cannot be closed; still report and audit
                             "Audit_fixed": audit("fixed", {"Post_fixed": SUCCEEDED}),
                         },
@@ -562,7 +590,7 @@ wf = {
                         "Audit_escalated": audit(f"@{{if(empty({FIX_ID}), 'escalated', 'not-run')}}", {"Post_escalation": SUCCEEDED}),
                     }
                 },
-                "runAfter": {"Count_recent_actions": SUCCEEDED},
+                "runAfter": {"Clean_checks": SUCCEEDED},
             },
         },
         "outputs": {},

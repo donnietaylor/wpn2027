@@ -694,6 +694,24 @@
           ]
         }
       },
+      "Clean_checks": {
+        "type": "InitializeVariable",
+        "description": "Healthy checks in a row after the fix. Used by Wait_until_healthy.",
+        "inputs": {
+          "variables": [
+            {
+              "name": "cleanChecks",
+              "type": "integer",
+              "value": 0
+            }
+          ]
+        },
+        "runAfter": {
+          "Count_recent_actions": [
+            "Succeeded"
+          ]
+        }
+      },
       "Gate": {
         "type": "If",
         "description": "Run the picked fix only if it is in the catalog, may run without a human, is connected, and its target matches the catalog row; plus high confidence, the kill switch off, and under the hourly cap. Every other pick goes to a human.",
@@ -777,41 +795,78 @@
           },
           "Wait_until_healthy": {
             "type": "Until",
-            "description": "Checks every 20 seconds, for up to 8 minutes, until the last minute of requests is healthy.",
-            "expression": "@equals(body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3], true)",
+            "description": "Requests the site every 5 seconds, for up to 8 minutes, until 7 checks in a row (30 seconds) return HTTP 200. Any other answer starts the count again.",
+            "expression": "@greaterOrEquals(variables('cleanChecks'), 7)",
             "limit": {
-              "count": 24,
+              "count": 120,
               "timeout": "PT8M"
             },
             "actions": {
-              "Wait_20_seconds": {
+              "Wait_5_seconds": {
                 "type": "Wait",
                 "inputs": {
                   "interval": {
-                    "count": 20,
+                    "count": 5,
                     "unit": "Second"
                   }
                 }
               },
-              "Verify_failure_rate": {
+              "Check_site": {
                 "type": "Http",
+                "description": "The home page reads from the database, so HTTP 200 means the site and its database both work. /health does not touch the database.",
                 "inputs": {
-                  "method": "POST",
-                  "uri": "https://api.loganalytics.io/v1/workspaces/@{appsetting('IR_WORKSPACE_ID')}/query",
-                  "headers": {
-                    "Content-Type": "application/json"
-                  },
-                  "body": {
-                    "query": "AppRequests\n| where TimeGenerated > ago(60s)\n| where AppRoleName == '@{last(split(appsetting('IR_TARGET_WEBAPP_ID'), '/'))}'\n| summarize Total = count(), Failed = countif(Success == false)\n| extend FailureRate = iff(Total == 0, 0.0, todouble(Failed) / Total)\n| extend Healthy = Total > 0 and FailureRate < 0.05"
-                  },
-                  "authentication": {
-                    "type": "ManagedServiceIdentity",
-                    "audience": "https://api.loganalytics.io"
+                  "method": "GET",
+                  "uri": "https://@{last(split(appsetting('IR_TARGET_WEBAPP_ID'), '/'))}.azurewebsites.net/",
+                  "retryPolicy": {
+                    "type": "none"
+                  }
+                },
+                "limit": {
+                  "timeout": "PT15S"
+                },
+                "runAfter": {
+                  "Wait_5_seconds": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Site_returned_200": {
+                "type": "If",
+                "expression": {
+                  "and": [
+                    {
+                      "equals": [
+                        "@coalesce(outputs('Check_site')?['statusCode'], 0)",
+                        200
+                      ]
+                    }
+                  ]
+                },
+                "actions": {
+                  "Count_clean_check": {
+                    "type": "IncrementVariable",
+                    "inputs": {
+                      "name": "cleanChecks",
+                      "value": 1
+                    }
+                  }
+                },
+                "else": {
+                  "actions": {
+                    "Start_count_again": {
+                      "type": "SetVariable",
+                      "inputs": {
+                        "name": "cleanChecks",
+                        "value": 0
+                      }
+                    }
                   }
                 },
                 "runAfter": {
-                  "Wait_20_seconds": [
-                    "Succeeded"
+                  "Check_site": [
+                    "Succeeded",
+                    "Failed",
+                    "TimedOut"
                   ]
                 }
               }
@@ -828,7 +883,7 @@
               "and": [
                 {
                   "equals": [
-                    "@body('Verify_failure_rate')?['tables']?[0]?['rows']?[0]?[3]",
+                    "@greaterOrEquals(variables('cleanChecks'), 7)",
                     true
                   ]
                 }
@@ -900,7 +955,7 @@
                                 },
                                 {
                                   "type": "TextBlock",
-                                  "text": "Fix: @{coalesce(body('Parse_verdict')?['fixId'], '')}, @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                  "text": "Fix: @{coalesce(body('Parse_verdict')?['fixId'], '')}, @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). The site has returned HTTP 200 for 30 seconds and the alert is closed (if it was a real alert).",
                                   "wrap": true
                                 }
                               ]
@@ -1184,7 +1239,7 @@
           }
         },
         "runAfter": {
-          "Count_recent_actions": [
+          "Clean_checks": [
             "Succeeded"
           ]
         }
