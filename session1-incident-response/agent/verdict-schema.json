@@ -1,11 +1,50 @@
 {
   "type": "object",
   "properties": {
-    "rootCause": { "type": "string" },
-    "evidence": { "type": "array", "items": { "type": "string" } },
-    "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
-    "action": { "type": "string", "enum": ["stopContainer", "escalate"] },
-    "target": { "type": "string" }
+    "rootCause": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "confidence": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "fixId": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "consideredFixes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "fixId": {
+            "type": "string"
+          },
+          "whyNot": {
+            "type": "string"
+          }
+        }
+      }
+    }
   },
-  "required": ["rootCause", "evidence", "confidence", "action", "target"]
+  "required": [
+    "rootCause",
+    "evidence",
+    "confidence",
+    "fixId",
+    "target",
+    "consideredFixes"
+  ]
 }

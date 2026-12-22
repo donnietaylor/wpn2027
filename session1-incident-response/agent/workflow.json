@@ -87,7 +87,7 @@
             "messages": [
               {
                 "role": "system",
-                "content": "You are an incident responder for a small Azure environment with several services. An Azure Monitor alert has fired.\nUse only your tools. Never state something you did not see in tool output.\n\nThe service that is failing is often not what caused the failure. The logs also contain errors, warnings and events that have nothing to do with this incident.\n\nWork like this:\n1. Find out what is failing, how, and when it started.\n2. Find out what the failing service depends on, and check the health of that dependency.\n3. If a dependency is unhealthy, find out who or what is putting it in that state.\n4. Check what changed or started shortly before the failures. A change that is close in time is only a suspect: it needs evidence that connects it to the errors.\n5. Rule out other suspects and unrelated errors, and say why in the evidence.\n\nThen pick one action:\n- stopContainer: one running container is causing the failure and stopping it would end it. Set target to the container group's exact name.\n- escalate: anything else, or when the evidence is weak or conflicting. Set target to an empty string.\n\nConfidence is high only when timing and at least one direct measurement both connect the cause to the failure.\n\nReply with JSON only, no other text:\n{\"rootCause\": \"<one or two sentences>\", \"evidence\": [\"<fact from a tool>\", \"...\"], \"confidence\": \"low|medium|high\", \"action\": \"stopContainer|escalate\", \"target\": \"<container group name or empty>\"}"
+                "content": "You are an incident responder for a small Azure environment with several services. An Azure Monitor alert has fired.\nUse only your tools. Never state something you did not see in tool output.\n\nThe service that is failing is often not what caused the failure. The logs also contain errors, warnings and events that have nothing to do with this incident.\n\nWork like this:\n1. Find out what is failing, how, and when it started.\n2. Find out what the failing service depends on, and check the health of that dependency.\n3. If a dependency is unhealthy, find out who or what is putting it in that state.\n4. Check what changed or started shortly before the failures. A change that is close in time is only a suspect: it needs evidence that connects it to the errors.\n5. Rule out other suspects and unrelated errors, and say why in the evidence.\n\nThen pick a fix. Search the fix catalog with find_fixes and read the candidates for the affected apps. Pick the one fix that removes the root cause you found. Copy its id and its target exactly. You do not run the fix and you do not know whether it will run: a separate step decides that.\nIf no fix in the catalog removes the root cause, or the evidence is weak or conflicting, set fixId and target to empty strings.\nIn consideredFixes, list the other fixes you looked at seriously and why you passed on each.\n\nConfidence is high only when timing and at least one direct measurement both connect the cause to the failure.\n\nReply with JSON only, no other text:\n{\"rootCause\": \"<one or two sentences>\", \"evidence\": [\"<fact from a tool>\", \"...\"], \"confidence\": \"low|medium|high\", \"fixId\": \"<catalog id or empty>\", \"target\": \"<the fix's target or empty>\", \"consideredFixes\": [{\"fixId\": \"<id>\", \"whyNot\": \"<reason>\"}]}"
               },
               {
                 "role": "user",
@@ -340,6 +340,81 @@
               }
             }
           },
+          "find_fixes": {
+            "description": "Searches the fix catalog: every remediation the operations team has defined, for every app. Returns every fix for one app: each fix's id, app, the symptom it is meant for, when not to use it, what it does, its target and its risk. An empty or unknown app name returns every fix for every app. Input: app (shop, checkout, payments, login, search, email, inventory, api-gateway, cdn or recommendations; empty string for every app).",
+            "agentParameterSchema": {
+              "type": "object",
+              "properties": {
+                "app": {
+                  "type": "string",
+                  "description": "App name, or an empty string for every app"
+                }
+              },
+              "required": [
+                "app"
+              ]
+            },
+            "actions": {
+              "Get_fix_catalog": {
+                "type": "Http",
+                "inputs": {
+                  "method": "GET",
+                  "uri": "@{appsetting('IR_FIX_TABLE_URL')}()",
+                  "headers": {
+                    "x-ms-version": "2020-12-06",
+                    "Accept": "application/json;odata=nometadata"
+                  },
+                  "authentication": {
+                    "type": "ManagedServiceIdentity",
+                    "audience": "https://storage.azure.com"
+                  }
+                }
+              },
+              "Matching_fixes": {
+                "type": "Query",
+                "inputs": {
+                  "from": "@body('Get_fix_catalog')?['value']",
+                  "where": "@or(empty(coalesce(agentParameters('app'), '')), equals(toLower(item()?['App']), toLower(coalesce(agentParameters('app'), ''))))"
+                },
+                "runAfter": {
+                  "Get_fix_catalog": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Fixes_or_all": {
+                "type": "Compose",
+                "description": "An unknown app name finds nothing: return the whole catalog instead, so the agent sees every app.",
+                "inputs": "@if(empty(body('Matching_fixes')), body('Get_fix_catalog')?['value'], body('Matching_fixes'))",
+                "runAfter": {
+                  "Matching_fixes": [
+                    "Succeeded"
+                  ]
+                }
+              },
+              "Fixes_result": {
+                "type": "Select",
+                "description": "Whether a fix may run without a human, and whether it is connected, is for the gate only: the model does not see it.",
+                "inputs": {
+                  "from": "@outputs('Fixes_or_all')",
+                  "select": {
+                    "id": "@item()?['RowKey']",
+                    "app": "@item()?['App']",
+                    "symptom": "@item()?['Symptom']",
+                    "whenNotToUse": "@item()?['WhenNotToUse']",
+                    "fix": "@item()?['Fix']",
+                    "target": "@item()?['Target']",
+                    "risk": "@item()?['Risk']"
+                  }
+                },
+                "runAfter": {
+                  "Fixes_or_all": [
+                    "Succeeded"
+                  ]
+                }
+              }
+            }
+          },
           "get_container_state": {
             "description": "Whether one container group is running or stopped, and when it last started. Needs the container group's name, from list_resources.",
             "agentParameterSchema": {
@@ -418,23 +493,34 @@
                   "high"
                 ]
               },
-              "action": {
-                "type": "string",
-                "enum": [
-                  "stopContainer",
-                  "escalate"
-                ]
+              "fixId": {
+                "type": "string"
               },
               "target": {
                 "type": "string"
+              },
+              "consideredFixes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "fixId": {
+                      "type": "string"
+                    },
+                    "whyNot": {
+                      "type": "string"
+                    }
+                  }
+                }
               }
             },
             "required": [
               "rootCause",
               "evidence",
               "confidence",
-              "action",
-              "target"
+              "fixId",
+              "target",
+              "consideredFixes"
             ]
           }
         },
@@ -552,6 +638,40 @@
           ]
         }
       },
+      "Look_up_fix": {
+        "type": "Http",
+        "description": "Reads the catalog row of the fix the agent picked. A made-up or empty id finds nothing.",
+        "inputs": {
+          "method": "GET",
+          "uri": "@{appsetting('IR_FIX_TABLE_URL')}()",
+          "queries": {
+            "$filter": "RowKey eq '@{replace(coalesce(body('Parse_verdict')?['fixId'], ''), '''', '')}'"
+          },
+          "headers": {
+            "x-ms-version": "2020-12-06",
+            "Accept": "application/json;odata=nometadata"
+          },
+          "authentication": {
+            "type": "ManagedServiceIdentity",
+            "audience": "https://storage.azure.com"
+          }
+        },
+        "runAfter": {
+          "Parse_verdict": [
+            "Succeeded"
+          ]
+        }
+      },
+      "The_fix": {
+        "type": "Compose",
+        "inputs": "@if(equals(length(coalesce(body('Look_up_fix')?['value'], json('[]'))), 1), first(body('Look_up_fix')?['value']), json('{}'))",
+        "runAfter": {
+          "Look_up_fix": [
+            "Succeeded",
+            "Failed"
+          ]
+        }
+      },
       "Count_recent_actions": {
         "type": "Http",
         "inputs": {
@@ -561,7 +681,7 @@
             "Content-Type": "application/json"
           },
           "body": {
-            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action == 'stopContainer' and Outcome != 'escalated' | count"
+            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Outcome in ('fixed', 'fix-failed') | count"
           },
           "authentication": {
             "type": "ManagedServiceIdentity",
@@ -569,14 +689,14 @@
           }
         },
         "runAfter": {
-          "Parse_verdict": [
+          "The_fix": [
             "Succeeded"
           ]
         }
       },
       "Gate": {
         "type": "If",
-        "description": "Act only on high confidence, an allow-listed action and target, the kill switch off, and under the hourly action cap.",
+        "description": "Run the picked fix only if it is in the catalog, may run without a human, is connected, and its target matches the catalog row; plus high confidence, the kill switch off, and under the hourly cap. Every other pick goes to a human.",
         "expression": {
           "and": [
             {
@@ -586,9 +706,27 @@
               ]
             },
             {
+              "equals": [
+                "@outputs('The_fix')?['Autonomous']",
+                true
+              ]
+            },
+            {
+              "equals": [
+                "@outputs('The_fix')?['Connected']",
+                true
+              ]
+            },
+            {
+              "equals": [
+                "@outputs('The_fix')?['Target']",
+                "@body('Parse_verdict')?['target']"
+              ]
+            },
+            {
               "contains": [
                 "@split(appsetting('IR_ALLOWED_ACTIONS'), ',')",
-                "@body('Parse_verdict')?['action']"
+                "@outputs('The_fix')?['Action']"
               ]
             },
             {
@@ -614,7 +752,7 @@
         "actions": {
           "Remediate": {
             "type": "Switch",
-            "expression": "@body('Parse_verdict')?['action']",
+            "expression": "@outputs('The_fix')?['Action']",
             "cases": {
               "Stop_container": {
                 "case": "stopContainer",
@@ -762,7 +900,7 @@
                                 },
                                 {
                                   "type": "TextBlock",
-                                  "text": "Action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                  "text": "Fix: @{coalesce(body('Parse_verdict')?['fixId'], '')}, @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). Failure rate is back to normal and the alert is closed (if it was a real alert).",
                                   "wrap": true
                                 }
                               ]
@@ -799,7 +937,7 @@
                       "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
                       "RootCause": "@{body('Parse_verdict')?['rootCause']}",
                       "Confidence": "@{body('Parse_verdict')?['confidence']}",
-                      "Action": "@{body('Parse_verdict')?['action']}",
+                      "Action": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalate', coalesce(body('Parse_verdict')?['fixId'], ''))}",
                       "Outcome": "fixed",
                       "Evidence": "@body('Parse_verdict')?['evidence']"
                     }
@@ -871,7 +1009,7 @@
                                   },
                                   {
                                     "type": "TextBlock",
-                                    "text": "Action taken: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The app is still not healthy.",
+                                    "text": "Fix run: @{coalesce(body('Parse_verdict')?['fixId'], '')}, @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). The app is still not healthy.",
                                     "wrap": true
                                   }
                                 ]
@@ -903,7 +1041,7 @@
                         "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
                         "RootCause": "@{body('Parse_verdict')?['rootCause']}",
                         "Confidence": "@{body('Parse_verdict')?['confidence']}",
-                        "Action": "@{body('Parse_verdict')?['action']}",
+                        "Action": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalate', coalesce(body('Parse_verdict')?['fixId'], ''))}",
                         "Outcome": "fix-failed",
                         "Evidence": "@body('Parse_verdict')?['evidence']"
                       }
@@ -985,7 +1123,12 @@
                               },
                               {
                                 "type": "TextBlock",
-                                "text": "Proposed action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The gate did not allow it to run automatically.",
+                                "text": "Proposed fix: @{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'none', coalesce(body('Parse_verdict')?['fixId'], ''))} @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). Not run: a human has to decide.",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Fixes it passed on: @{string(body('Parse_verdict')?['consideredFixes'])}",
                                 "wrap": true
                               },
                               {
@@ -1022,8 +1165,8 @@
                     "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
                     "RootCause": "@{body('Parse_verdict')?['rootCause']}",
                     "Confidence": "@{body('Parse_verdict')?['confidence']}",
-                    "Action": "@{body('Parse_verdict')?['action']}",
-                    "Outcome": "escalated",
+                    "Action": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalate', coalesce(body('Parse_verdict')?['fixId'], ''))}",
+                    "Outcome": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalated', 'not-run')}",
                     "Evidence": "@body('Parse_verdict')?['evidence']"
                   }
                 ],

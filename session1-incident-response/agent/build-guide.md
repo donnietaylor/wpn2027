@@ -18,9 +18,9 @@ The workflow kind is `Agentic` (the **Autonomous agents** type in the portal). I
 
 ## Rebuild one tool (on stage)
 
-Deploy with `-IncludeLiveWorkflow` to get `ir-agent-live`, a second finished copy of `ir-agent` with all five tools. The alert does not call it, so you can take it apart safely.
+Deploy with `-IncludeLiveWorkflow` to get `ir-agent-live`, a second finished copy of `ir-agent` with all six tools. The alert does not call it, so you can take it apart safely.
 
-1. Open `ir-agent-live` in the designer and walk through the five tools.
+1. Open `ir-agent-live` in the designer and walk through the six tools.
 2. To rebuild one, delete `get_log_summary` (one action, one query) and add it back from `tools.md`. Or do not save, and the finished copy stays as it was.
 3. To restore the copy after saving changes, run `deploy.ps1` again with `-IncludeLiveWorkflow`.
 
@@ -51,12 +51,17 @@ Use a payload where `data.essentials.monitorCondition` is `Fired` and `alertTarg
 | Check | Source |
 | --- | --- |
 | Confidence is `high` | Agent verdict |
-| Action is in `IR_ALLOWED_ACTIONS` | App setting (default `stopContainer`) |
+| The picked `fixId` is exactly one row in the fix catalog | `fixcatalog` table (`Look_up_fix`) |
+| That row may run without a human (`Autonomous`) and is wired up (`Connected`) | Fix catalog row |
+| The verdict's target matches the row's target | Fix catalog row |
+| The row's action is in `IR_ALLOWED_ACTIONS` | App setting (default `stopContainer`) |
 | Target is in `IR_STOPPABLE_CONTAINERS` | App setting (default `reporting-job`) |
 | Kill switch is off | App setting `IR_KILL_SWITCH` |
-| Fewer than `IR_MAX_ACTIONS_PER_HOUR` actions in the last hour | `IncidentAudit_CL` table |
+| Fewer than `IR_MAX_ACTIONS_PER_HOUR` fixes run in the last hour | `IncidentAudit_CL` table |
 
-Anything that fails the gate goes to Teams for a human, and every outcome is written to `IncidentAudit_CL`.
+Anything that fails the gate goes to Teams for a human, and every outcome is written to `IncidentAudit_CL`: `fixed`, `fix-failed`, `not-run` (a fix was picked but the gate refused it) or `escalated` (no fix picked).
+
+The gate has one branch for every fix, not one per fix: it reads the picked row and switches on its `Action`. To add a fix, add a row to `fix-catalog.json` and run `load-fix-catalog.ps1`. To let a new kind of action run, add a case to the `Remediate` switch and the permission it needs, then mark its rows `connected`.
 
 ## Changing the workflow
 

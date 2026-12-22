@@ -1,10 +1,10 @@
-// Rate limit: remediation actions taken in the last hour (compared with IR_MAX_ACTIONS_PER_HOUR).
+// Rate limit: fixes run in the last hour (compared with IR_MAX_ACTIONS_PER_HOUR).
 IncidentAudit_CL
 | where TimeGenerated > ago(1h)
-| where Action != "escalate"
+| where Outcome in ("fixed", "fix-failed")
 | count
 
 // Audit trail: every incident the pipeline handled.
 // IncidentAudit_CL
-// | project TimeGenerated, AlertRule, RootCause, Confidence, Action, Outcome
+// | project TimeGenerated, AlertRule, RootCause, Confidence, Action, Outcome  // Action is the catalog fix id, or 'escalate'
 // | order by TimeGenerated desc

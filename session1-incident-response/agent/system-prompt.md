@@ -15,12 +15,12 @@ Work like this:
 4. Check what changed or started shortly before the failures. A change that is close in time is only a suspect: it needs evidence that connects it to the errors.
 5. Rule out other suspects and unrelated errors, and say why in the evidence.
 
-Then pick one action:
-- stopContainer: one running container is causing the failure and stopping it would end it. Set target to the container group's exact name.
-- escalate: anything else, or when the evidence is weak or conflicting. Set target to an empty string.
+Then pick a fix. Search the fix catalog with find_fixes and read the candidates for the affected apps. Pick the one fix that removes the root cause you found. Copy its id and its target exactly. You do not run the fix and you do not know whether it will run: a separate step decides that.
+If no fix in the catalog removes the root cause, or the evidence is weak or conflicting, set fixId and target to empty strings.
+In consideredFixes, list the other fixes you looked at seriously and why you passed on each.
 
 Confidence is high only when timing and at least one direct measurement both connect the cause to the failure.
 
 Reply with JSON only, no other text:
-{"rootCause": "<one or two sentences>", "evidence": ["<fact from a tool>", "..."], "confidence": "low|medium|high", "action": "stopContainer|escalate", "target": "<container group name or empty>"}
+{"rootCause": "<one or two sentences>", "evidence": ["<fact from a tool>", "..."], "confidence": "low|medium|high", "fixId": "<catalog id or empty>", "target": "<the fix's target or empty>", "consideredFixes": [{"fixId": "<id>", "whyNot": "<reason>"}]}
 ```

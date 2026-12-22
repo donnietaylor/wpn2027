@@ -27,9 +27,13 @@ out_path = args.out or os.path.join(HERE, "workflow-placeholder.json" if args.pl
 MSI_LA = {"type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io"}
 MSI_ARM = {"type": "ManagedServiceIdentity", "audience": "https://management.azure.com"}
 MSI_MON = {"type": "ManagedServiceIdentity", "audience": "https://monitor.azure.com"}
+MSI_STORAGE = {"type": "ManagedServiceIdentity", "audience": "https://storage.azure.com"}
+TABLE_HEADERS = {"x-ms-version": "2020-12-06", "Accept": "application/json;odata=nometadata"}
 WEBAPP = "@{appsetting('IR_TARGET_WEBAPP_ID')}"
 ESS = "triggerBody()?['data']?['essentials']"
 V = "body('Parse_verdict')"
+FIX = "outputs('The_fix')"  # the catalog row of the fix the agent picked, or {} if there is none
+FIX_ID = f"coalesce({V}?['fixId'], '')"
 
 
 def la_query(query, run_after):
@@ -93,7 +97,7 @@ def audit(outcome, run_after):
                 "TargetResourceId": WEBAPP,
                 "RootCause": f"@{{{V}?['rootCause']}}",
                 "Confidence": f"@{{{V}?['confidence']}}",
-                "Action": f"@{{{V}?['action']}}",
+                "Action": f"@{{if(empty({FIX_ID}), 'escalate', {FIX_ID})}}",
                 "Outcome": outcome,
                 "Evidence": f"@{V}?['evidence']",
             }],
@@ -237,6 +241,46 @@ AGENT_TOOLS = {
             },
         },
     },
+    "find_fixes": {
+        "description": "Searches the fix catalog: every remediation the operations team has defined, for every app. Returns every fix for one app: each fix's id, app, the symptom it is meant for, when not to use it, what it does, its target and its risk. An empty or unknown app name returns every fix for every app. Input: app (shop, checkout, payments, login, search, email, inventory, api-gateway, cdn or recommendations; empty string for every app).",
+        "agentParameterSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "App name, or an empty string for every app"},
+            },
+            "required": ["app"],
+        },
+        "actions": {
+            "Get_fix_catalog": {
+                "type": "Http",
+                "inputs": {"method": "GET", "uri": "@{appsetting('IR_FIX_TABLE_URL')}()", "headers": TABLE_HEADERS, "authentication": MSI_STORAGE},
+            },
+            "Matching_fixes": {
+                "type": "Query",
+                "inputs": {
+                    "from": "@body('Get_fix_catalog')?['value']",
+                    "where": "@or(empty(coalesce(agentParameters('app'), '')), equals(toLower(item()?['App']), toLower(coalesce(agentParameters('app'), ''))))",
+                },
+                "runAfter": {"Get_fix_catalog": SUCCEEDED},
+            },
+            "Fixes_or_all": {
+                "type": "Compose",
+                "description": "An unknown app name finds nothing: return the whole catalog instead, so the agent sees every app.",
+                "inputs": "@if(empty(body('Matching_fixes')), body('Get_fix_catalog')?['value'], body('Matching_fixes'))",
+                "runAfter": {"Matching_fixes": SUCCEEDED},
+            },
+            "Fixes_result": {
+                "type": "Select",
+                "description": "Whether a fix may run without a human, and whether it is connected, is for the gate only: the model does not see it.",
+                "inputs": {
+                    "from": "@outputs('Fixes_or_all')",
+                    "select": {"id": "@item()?['RowKey']", "app": "@item()?['App']", "symptom": "@item()?['Symptom']", "whenNotToUse": "@item()?['WhenNotToUse']",
+                               "fix": "@item()?['Fix']", "target": "@item()?['Target']", "risk": "@item()?['Risk']"},
+                },
+                "runAfter": {"Fixes_or_all": SUCCEEDED},
+            },
+        },
+    },
     "get_container_state": {
         "description": "Whether one container group is running or stopped, and when it last started. Needs the container group's name, from list_resources.",
         "agentParameterSchema": {
@@ -276,8 +320,9 @@ if args.placeholder:
                 "rootCause": "Placeholder verdict: the agent has not been added yet",
                 "evidence": ["Placeholder: replace this Compose with the Agent action"],
                 "confidence": "low",
-                "action": "escalate",
+                "fixId": "",
                 "target": "",
+                "consideredFixes": [],
             })
         },
         "runAfter": {"Only_fired_alerts": SUCCEEDED},
@@ -398,17 +443,37 @@ wf = {
                 "runAfter": {"Investigate": SUCCEEDED},
             },
             "Agent_did_not_answer": agent_failed_branch(),
+            "Look_up_fix": {
+                "type": "Http",
+                "description": "Reads the catalog row of the fix the agent picked. A made-up or empty id finds nothing.",
+                "inputs": {
+                    "method": "GET",
+                    "uri": "@{appsetting('IR_FIX_TABLE_URL')}()",
+                    "queries": {"$filter": f"RowKey eq '@{{replace({FIX_ID}, '''', '')}}'"},
+                    "headers": TABLE_HEADERS,
+                    "authentication": MSI_STORAGE,
+                },
+                "runAfter": {"Parse_verdict": SUCCEEDED},
+            },
+            "The_fix": {
+                "type": "Compose",
+                "inputs": "@if(equals(length(coalesce(body('Look_up_fix')?['value'], json('[]'))), 1), first(body('Look_up_fix')?['value']), json('{}'))",
+                "runAfter": {"Look_up_fix": ["Succeeded", "Failed"]},
+            },
             "Count_recent_actions": la_query(
-                "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action == 'stopContainer' and Outcome != 'escalated' | count",
-                {"Parse_verdict": SUCCEEDED},
+                "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Outcome in ('fixed', 'fix-failed') | count",
+                {"The_fix": SUCCEEDED},
             ),
             "Gate": {
                 "type": "If",
-                "description": "Act only on high confidence, an allow-listed action and target, the kill switch off, and under the hourly action cap.",
+                "description": "Run the picked fix only if it is in the catalog, may run without a human, is connected, and its target matches the catalog row; plus high confidence, the kill switch off, and under the hourly cap. Every other pick goes to a human.",
                 "expression": {
                     "and": [
                         {"equals": [f"@{V}?['confidence']", "high"]},
-                        {"contains": ["@split(appsetting('IR_ALLOWED_ACTIONS'), ',')", f"@{V}?['action']"]},
+                        {"equals": [f"@{FIX}?['Autonomous']", True]},
+                        {"equals": [f"@{FIX}?['Connected']", True]},
+                        {"equals": [f"@{FIX}?['Target']", f"@{V}?['target']"]},
+                        {"contains": ["@split(appsetting('IR_ALLOWED_ACTIONS'), ',')", f"@{FIX}?['Action']"]},
                         {"contains": ["@split(appsetting('IR_STOPPABLE_CONTAINERS'), ',')", f"@{V}?['target']"]},
                         {"equals": ["@toLower(appsetting('IR_KILL_SWITCH'))", "false"]},
                         {"less": [
@@ -420,7 +485,7 @@ wf = {
                 "actions": {
                     "Remediate": {
                         "type": "Switch",
-                        "expression": f"@{V}?['action']",
+                        "expression": f"@{FIX}?['Action']",
                         "cases": {
                             "Stop_container": {
                                 "case": "stopContainer",
@@ -468,7 +533,7 @@ wf = {
                             "Post_fixed": teams("Post_fixed_card", "Fixed automatically", "Good", [
                                 f"Alert: @{{{ESS}?['alertRule']}}",
                                 f"Root cause: @{{{V}?['rootCause']}}",
-                                f"Action: @{{{V}?['action']}} @{{{V}?['target']}}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                f"Fix: @{{{FIX_ID}}}, @{{{FIX}?['Fix']}} (@{{{V}?['target']}}). Failure rate is back to normal and the alert is closed (if it was a real alert).",
                             ], {"Close_alert": ["Succeeded", "Failed"]}),  # a replayed test alert cannot be closed; still report and audit
                             "Audit_fixed": audit("fixed", {"Post_fixed": SUCCEEDED}),
                         },
@@ -477,7 +542,7 @@ wf = {
                                 "Post_fix_failed": teams("Post_fix_failed_card", "Fix did not hold: a human is needed", "Attention", [
                                     f"Alert: @{{{ESS}?['alertRule']}}",
                                     f"Root cause guess: @{{{V}?['rootCause']}} (confidence: @{{{V}?['confidence']}})",
-                                    f"Action taken: @{{{V}?['action']}} @{{{V}?['target']}}. The app is still not healthy.",
+                                    f"Fix run: @{{{FIX_ID}}}, @{{{FIX}?['Fix']}} (@{{{V}?['target']}}). The app is still not healthy.",
                                 ], {}),
                                 "Audit_fix_failed": audit("fix-failed", {"Post_fix_failed": SUCCEEDED}),
                             }
@@ -490,10 +555,11 @@ wf = {
                         "Post_escalation": teams("Post_escalation_card", "Needs a human", "Warning", [
                             f"Alert: @{{{ESS}?['alertRule']}}",
                             f"Root cause guess: @{{{V}?['rootCause']}} (confidence: @{{{V}?['confidence']}})",
-                            f"Proposed action: @{{{V}?['action']}} @{{{V}?['target']}}. The gate did not allow it to run automatically.",
+                            f"Proposed fix: @{{if(empty({FIX_ID}), 'none', {FIX_ID})}} @{{{FIX}?['Fix']}} (@{{{V}?['target']}}). Not run: a human has to decide.",
+                            f"Fixes it passed on: @{{string({V}?['consideredFixes'])}}",
                             f"Evidence: @{{join({V}?['evidence'], '; ')}}",
                         ], {}),
-                        "Audit_escalated": audit("escalated", {"Post_escalation": SUCCEEDED}),
+                        "Audit_escalated": audit(f"@{{if(empty({FIX_ID}), 'escalated', 'not-run')}}", {"Post_escalation": SUCCEEDED}),
                     }
                 },
                 "runAfter": {"Count_recent_actions": SUCCEEDED},

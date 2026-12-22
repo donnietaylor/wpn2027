@@ -87,6 +87,9 @@ if (-not $SkipApp) {
   Wait-Healthy "https://$webApp.azurewebsites.net/health"
 }
 
+Step 'Fix catalog (agent/fix-catalog.json into the fixcatalog table)'
+& (Join-Path $root 'load-fix-catalog.ps1') -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Prefix $Prefix
+
 Step "Workflow '$WorkflowName' ($(if ($Placeholder) { 'placeholder AI step' } else { 'with the Agent' }))"
 $pkg = Join-Path $work 'logicapp'
 New-Item -ItemType Directory -Path (Join-Path $pkg $WorkflowName) | Out-Null

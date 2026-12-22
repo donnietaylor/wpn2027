@@ -82,7 +82,7 @@
         "type": "Compose",
         "description": "PLACEHOLDER for the Agent action (see agent/build-guide.md). Returns a fixed verdict in the same shape as the agent's output, so the workflow runs end to end without AI.",
         "inputs": {
-          "lastAssistantMessage": "{\"rootCause\": \"Placeholder verdict: the agent has not been added yet\", \"evidence\": [\"Placeholder: replace this Compose with the Agent action\"], \"confidence\": \"low\", \"action\": \"escalate\", \"target\": \"\"}"
+          "lastAssistantMessage": "{\"rootCause\": \"Placeholder verdict: the agent has not been added yet\", \"evidence\": [\"Placeholder: replace this Compose with the Agent action\"], \"confidence\": \"low\", \"fixId\": \"\", \"target\": \"\", \"consideredFixes\": []}"
         },
         "runAfter": {
           "Only_fired_alerts": [
@@ -115,23 +115,34 @@
                   "high"
                 ]
               },
-              "action": {
-                "type": "string",
-                "enum": [
-                  "stopContainer",
-                  "escalate"
-                ]
+              "fixId": {
+                "type": "string"
               },
               "target": {
                 "type": "string"
+              },
+              "consideredFixes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "fixId": {
+                      "type": "string"
+                    },
+                    "whyNot": {
+                      "type": "string"
+                    }
+                  }
+                }
               }
             },
             "required": [
               "rootCause",
               "evidence",
               "confidence",
-              "action",
-              "target"
+              "fixId",
+              "target",
+              "consideredFixes"
             ]
           }
         },
@@ -249,6 +260,40 @@
           ]
         }
       },
+      "Look_up_fix": {
+        "type": "Http",
+        "description": "Reads the catalog row of the fix the agent picked. A made-up or empty id finds nothing.",
+        "inputs": {
+          "method": "GET",
+          "uri": "@{appsetting('IR_FIX_TABLE_URL')}()",
+          "queries": {
+            "$filter": "RowKey eq '@{replace(coalesce(body('Parse_verdict')?['fixId'], ''), '''', '')}'"
+          },
+          "headers": {
+            "x-ms-version": "2020-12-06",
+            "Accept": "application/json;odata=nometadata"
+          },
+          "authentication": {
+            "type": "ManagedServiceIdentity",
+            "audience": "https://storage.azure.com"
+          }
+        },
+        "runAfter": {
+          "Parse_verdict": [
+            "Succeeded"
+          ]
+        }
+      },
+      "The_fix": {
+        "type": "Compose",
+        "inputs": "@if(equals(length(coalesce(body('Look_up_fix')?['value'], json('[]'))), 1), first(body('Look_up_fix')?['value']), json('{}'))",
+        "runAfter": {
+          "Look_up_fix": [
+            "Succeeded",
+            "Failed"
+          ]
+        }
+      },
       "Count_recent_actions": {
         "type": "Http",
         "inputs": {
@@ -258,7 +303,7 @@
             "Content-Type": "application/json"
           },
           "body": {
-            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Action == 'stopContainer' and Outcome != 'escalated' | count"
+            "query": "IncidentAudit_CL | where TimeGenerated > ago(1h) | where Outcome in ('fixed', 'fix-failed') | count"
           },
           "authentication": {
             "type": "ManagedServiceIdentity",
@@ -266,14 +311,14 @@
           }
         },
         "runAfter": {
-          "Parse_verdict": [
+          "The_fix": [
             "Succeeded"
           ]
         }
       },
       "Gate": {
         "type": "If",
-        "description": "Act only on high confidence, an allow-listed action and target, the kill switch off, and under the hourly action cap.",
+        "description": "Run the picked fix only if it is in the catalog, may run without a human, is connected, and its target matches the catalog row; plus high confidence, the kill switch off, and under the hourly cap. Every other pick goes to a human.",
         "expression": {
           "and": [
             {
@@ -283,9 +328,27 @@
               ]
             },
             {
+              "equals": [
+                "@outputs('The_fix')?['Autonomous']",
+                true
+              ]
+            },
+            {
+              "equals": [
+                "@outputs('The_fix')?['Connected']",
+                true
+              ]
+            },
+            {
+              "equals": [
+                "@outputs('The_fix')?['Target']",
+                "@body('Parse_verdict')?['target']"
+              ]
+            },
+            {
               "contains": [
                 "@split(appsetting('IR_ALLOWED_ACTIONS'), ',')",
-                "@body('Parse_verdict')?['action']"
+                "@outputs('The_fix')?['Action']"
               ]
             },
             {
@@ -311,7 +374,7 @@
         "actions": {
           "Remediate": {
             "type": "Switch",
-            "expression": "@body('Parse_verdict')?['action']",
+            "expression": "@outputs('The_fix')?['Action']",
             "cases": {
               "Stop_container": {
                 "case": "stopContainer",
@@ -459,7 +522,7 @@
                                 },
                                 {
                                   "type": "TextBlock",
-                                  "text": "Action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. Failure rate is back to normal and the alert is closed (if it was a real alert).",
+                                  "text": "Fix: @{coalesce(body('Parse_verdict')?['fixId'], '')}, @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). Failure rate is back to normal and the alert is closed (if it was a real alert).",
                                   "wrap": true
                                 }
                               ]
@@ -496,7 +559,7 @@
                       "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
                       "RootCause": "@{body('Parse_verdict')?['rootCause']}",
                       "Confidence": "@{body('Parse_verdict')?['confidence']}",
-                      "Action": "@{body('Parse_verdict')?['action']}",
+                      "Action": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalate', coalesce(body('Parse_verdict')?['fixId'], ''))}",
                       "Outcome": "fixed",
                       "Evidence": "@body('Parse_verdict')?['evidence']"
                     }
@@ -568,7 +631,7 @@
                                   },
                                   {
                                     "type": "TextBlock",
-                                    "text": "Action taken: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The app is still not healthy.",
+                                    "text": "Fix run: @{coalesce(body('Parse_verdict')?['fixId'], '')}, @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). The app is still not healthy.",
                                     "wrap": true
                                   }
                                 ]
@@ -600,7 +663,7 @@
                         "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
                         "RootCause": "@{body('Parse_verdict')?['rootCause']}",
                         "Confidence": "@{body('Parse_verdict')?['confidence']}",
-                        "Action": "@{body('Parse_verdict')?['action']}",
+                        "Action": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalate', coalesce(body('Parse_verdict')?['fixId'], ''))}",
                         "Outcome": "fix-failed",
                         "Evidence": "@body('Parse_verdict')?['evidence']"
                       }
@@ -682,7 +745,12 @@
                               },
                               {
                                 "type": "TextBlock",
-                                "text": "Proposed action: @{body('Parse_verdict')?['action']} @{body('Parse_verdict')?['target']}. The gate did not allow it to run automatically.",
+                                "text": "Proposed fix: @{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'none', coalesce(body('Parse_verdict')?['fixId'], ''))} @{outputs('The_fix')?['Fix']} (@{body('Parse_verdict')?['target']}). Not run: a human has to decide.",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Fixes it passed on: @{string(body('Parse_verdict')?['consideredFixes'])}",
                                 "wrap": true
                               },
                               {
@@ -719,8 +787,8 @@
                     "TargetResourceId": "@{appsetting('IR_TARGET_WEBAPP_ID')}",
                     "RootCause": "@{body('Parse_verdict')?['rootCause']}",
                     "Confidence": "@{body('Parse_verdict')?['confidence']}",
-                    "Action": "@{body('Parse_verdict')?['action']}",
-                    "Outcome": "escalated",
+                    "Action": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalate', coalesce(body('Parse_verdict')?['fixId'], ''))}",
+                    "Outcome": "@{if(empty(coalesce(body('Parse_verdict')?['fixId'], '')), 'escalated', 'not-run')}",
                     "Evidence": "@body('Parse_verdict')?['evidence']"
                   }
                 ],
